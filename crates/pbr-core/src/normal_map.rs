@@ -124,6 +124,10 @@ pub struct NormalMapParams {
     pub strength_max: f32,
     /// Invert the height (1 - h) before processing.
     pub invert_height: bool,
+    /// Stretch the height range to the full 0..1 before processing
+    /// (brightness normalization): gives the same relief regardless of how
+    /// much of the 8/16-bit range the source actually uses.
+    pub normalize: bool,
     /// Write the processed height into the output alpha channel.
     pub height_in_alpha: bool,
 }
@@ -141,6 +145,7 @@ impl Default for NormalMapParams {
             strength: 1.0,
             strength_max: 5.0,
             invert_height: false,
+            normalize: false,
             height_in_alpha: false,
         }
     }
@@ -332,6 +337,20 @@ pub fn preprocess(field: &HeightField, params: &NormalMapParams) -> HeightField 
             if params.invert_height { 1.0 - v } else { v }
         })
         .collect();
+    if params.normalize {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in &data {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        let span = hi - lo;
+        if span > 1e-4 {
+            for v in data.iter_mut() {
+                *v = (*v - lo) / span;
+            }
+        }
+    }
     if params.smoothing > 0 {
         data = box_blur(&data, w, h, params.smoothing as usize);
     }
@@ -829,6 +848,29 @@ mod tests {
         let q = p.sanitized();
         assert_eq!(q.deband_strength, MAX_DEBAND_STRENGTH);
         assert_eq!(q.deband_threshold, MIN_DEBAND_THRESHOLD);
+    }
+
+    #[test]
+    fn normalize_stretches_the_height_range_to_full() {
+        // Low-contrast ramp 0.2..0.6: without normalization it stays cramped,
+        // with it the processed height spans 0..1.
+        let f = field(21, 5, |x, _| 0.2 + 0.02 * x as f32);
+        let mut params = NormalMapParams::default();
+        params.normalize = false;
+        let plain = preprocess(&f, &params);
+        assert!((plain.data[0] - 0.2).abs() < 1e-4);
+        assert!((plain.data[20] - 0.6).abs() < 1e-4);
+
+        params.normalize = true;
+        let norm = preprocess(&f, &params);
+        assert!(norm.data[0].abs() < 1e-4);
+        assert!((norm.data[20] - 1.0).abs() < 1e-4);
+        assert!((norm.data[10] - 0.5).abs() < 1e-4);
+
+        // A flat image has no range to stretch and must not produce NaNs.
+        let flat = field(4, 4, |_, _| 0.3);
+        let out = preprocess(&flat, &params);
+        assert!(out.data.iter().all(|v| (v - 0.3).abs() < 1e-6));
     }
 
     #[test]

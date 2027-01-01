@@ -278,6 +278,58 @@ fn request_thumb(
     }
 }
 
+/// Open a file with its associated editor/viewer (Windows shell).
+fn open_in_editor(path: &str) {
+    let path = path.trim();
+    if path.is_empty() || !Path::new(path).exists() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", path])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// Show a file in Explorer (selected) or open its folder if it is gone.
+fn reveal_in_folder(path: &str) {
+    let path = path.trim();
+    if path.is_empty() {
+        return;
+    }
+    let p = Path::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if p.exists() {
+            cmd.arg(format!("/select,{}", p.display()));
+        } else if let Some(dir) = p.parent() {
+            if !dir.as_os_str().is_empty() && dir.exists() {
+                cmd.arg(dir);
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
+        let _ = cmd.creation_flags(0x0800_0000).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = p.parent().unwrap_or(p);
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     let state = Rc::new(RefCell::new(AppState::new()));
@@ -557,6 +609,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
             ui.set_nm_invert_height(params.invert_height);
+            ui.set_nm_normalize(params.normalize);
             ui.set_nm_height_in_alpha(params.height_in_alpha);
             ui.set_nm_deband(params.deband);
             ui.set_nm_deband_strength(params.deband_strength);
@@ -727,6 +780,13 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_viewer_has_image(active_img.is_some());
             ui.set_viewer_image(active_img.unwrap_or_default());
             ui.set_viewer_empty_text(vw.empty_text.as_str().into());
+            ui.set_viewer_path(
+                vw.keys
+                    .get(vw.active)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+                    .into(),
+            );
         }
     });
 
@@ -1565,6 +1625,25 @@ fn main() -> Result<(), slint::PlatformError> {
             save();
             refresh();
         }
+    });
+
+    ui.on_set_nm_normalize({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |checked: bool| {
+            state.borrow_mut().normal_params.normalize = checked;
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_open_file(|path: SharedString| {
+        open_in_editor(path.as_str());
+    });
+
+    ui.on_open_folder(|path: SharedString| {
+        reveal_in_folder(path.as_str());
     });
 
     ui.on_set_nm_height_in_alpha({

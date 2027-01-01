@@ -252,6 +252,7 @@ export component MainWindow inherits Window {
     in-out property <string> nm-strength-max-label: "5.0";
     in-out property <bool> nm-max-edit-focused: false;
     in property <bool> nm-invert-height: false;
+    in property <bool> nm-normalize: false;
     in property <bool> nm-height-in-alpha: false;
     in property <bool> nm-deband: false;
     in property <float> nm-deband-strength: 3.0;
@@ -266,6 +267,7 @@ export component MainWindow inherits Window {
     // ---- image viewer overlay ----
     in-out property <bool> viewer-open: false;
     in property <string> viewer-title: "";
+    in property <string> viewer-path: "";
     in property <[string]> viewer-modes;
     in property <int> viewer-mode: 0;
     in property <image> viewer-image;
@@ -302,6 +304,9 @@ export component MainWindow inherits Window {
     callback set-nm-smooth(string);
     callback set-nm-strength(float);
     callback set-nm-invert-height(bool);
+    callback set-nm-normalize(bool);
+    callback open-file(string);
+    callback open-folder(string);
     callback set-nm-height-in-alpha(bool);
     callback set-nm-deband(bool);
     callback set-nm-deband-strength(float);
@@ -692,11 +697,22 @@ export component MainWindow inherits Window {
                             spacing: 1px;
                             horizontal-stretch: 1;
                             alignment: center;
-                            Text {
-                                text: root.output-path == "" ? "Результат: —" : "Результат: " + root.output-path;
-                                font-size: 11px;
-                                color: #8b93a1;
-                                overflow: elide;
+                            Rectangle {
+                                height: 16px;
+                                out-link := Text {
+                                    text: root.output-path == "" ? "Результат: —" : "Результат: " + root.output-path;
+                                    font-size: 11px;
+                                    color: root.output-path == "" ? #8b93a1 : (out-link-touch.has-hover ? #ffb873 : #f2a65a);
+                                    overflow: elide;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                }
+                                out-link-touch := TouchArea {
+                                    enabled: root.output-path != "";
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-file(root.output-path); }
+                                }
                             }
                             Text {
                                 text: root.status;
@@ -705,6 +721,16 @@ export component MainWindow inherits Window {
                                 overflow: elide;
                                 visible: root.status != "";
                             }
+                        }
+                        ActionButton {
+                            label: "Открыть";
+                            enabled: root.output-path != "";
+                            clicked => { root.open-file(root.output-path); }
+                        }
+                        ActionButton {
+                            label: "Открыть папку";
+                            enabled: root.output-path != "";
+                            clicked => { root.open-folder(root.output-path); }
                         }
                         ActionButton {
                             label: "Распаковать текстуру";
@@ -1144,6 +1170,17 @@ export component MainWindow inherits Window {
                             color: #d5dae3;
                             vertical-alignment: center;
                         }
+                        Rectangle { width: 12px; }
+                        CheckToggle {
+                            checked: root.nm-normalize;
+                            toggled(checked) => { root.set-nm-normalize(checked); }
+                        }
+                        Text {
+                            text: "Нормализация яркости";
+                            font-size: 12px;
+                            color: #d5dae3;
+                            vertical-alignment: center;
+                        }
                         Rectangle { horizontal-stretch: 1; }
                     }
                 }
@@ -1328,11 +1365,22 @@ export component MainWindow inherits Window {
                             spacing: 1px;
                             horizontal-stretch: 1;
                             alignment: center;
-                            Text {
-                                text: root.nm-output-path == "" ? "Результат: —" : "Результат: " + root.nm-output-path;
-                                font-size: 11px;
-                                color: #8b93a1;
-                                overflow: elide;
+                            Rectangle {
+                                height: 16px;
+                                nm-link := Text {
+                                    text: root.nm-output-path == "" ? "Результат: —" : "Результат: " + root.nm-output-path;
+                                    font-size: 11px;
+                                    color: root.nm-output-path == "" ? #8b93a1 : (nm-link-touch.has-hover ? #ffb873 : #f2a65a);
+                                    overflow: elide;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                }
+                                nm-link-touch := TouchArea {
+                                    enabled: root.nm-output-path != "";
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-file(root.nm-output-path); }
+                                }
                             }
                             Text {
                                 text: root.nm-status;
@@ -1341,6 +1389,16 @@ export component MainWindow inherits Window {
                                 overflow: elide;
                                 visible: root.nm-status != "";
                             }
+                        }
+                        ActionButton {
+                            label: "Открыть";
+                            enabled: root.nm-output-path != "" && !root.nm-running;
+                            clicked => { root.open-file(root.nm-output-path); }
+                        }
+                        ActionButton {
+                            label: "Открыть папку";
+                            enabled: root.nm-output-path != "" && !root.nm-running;
+                            clicked => { root.open-folder(root.nm-output-path); }
                         }
                         ActionButton {
                             label: root.nm-running ? "Генерация…" : (root.nm-count > 1 ? "Сгенерировать карты нормалей" : "Сгенерировать карту нормалей");
@@ -1390,6 +1448,16 @@ export component MainWindow inherits Window {
                         label: m;
                         active: i == root.viewer-mode;
                         clicked => { root.set-viewer-mode(i); }
+                    }
+                    ActionButton {
+                        label: "Открыть";
+                        enabled: root.viewer-path != "";
+                        clicked => { root.open-file(root.viewer-path); }
+                    }
+                    ActionButton {
+                        label: "Открыть папку";
+                        enabled: root.viewer-path != "";
+                        clicked => { root.open-folder(root.viewer-path); }
                     }
                     Rectangle { width: 4px; }
                     ActionButton {
