@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 //! Slint adapter. Everything UI-specific lives here; the app itself is in
 //! `pbr-app` and `pbr-core`, so swapping Slint for another toolkit means
 //! replacing this crate only.
@@ -300,6 +302,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let any_texture = state.slots.iter().any(|s| !s.is_empty());
             let ready = plan.as_ref().map(|p| p.is_ready()).unwrap_or(false);
             ui.set_can_combine(ready && any_texture);
+            ui.set_can_unpack(state.has_unpackable());
             ui.set_status(view.status.as_str().into());
         }
     });
@@ -603,6 +606,27 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             view.borrow_mut().status = match result {
                 Ok(path) => format!("Готово: {path}"),
+                Err(e) => format!("Ошибка: {e}"),
+            };
+            refresh();
+        }
+    });
+
+    ui.on_unpack_texture({
+        let state = state.clone();
+        let view = view.clone();
+        let refresh = refresh.clone();
+        move || {
+            let result = state.borrow().unpack();
+            view.borrow_mut().status = match result {
+                Ok(files) => {
+                    let folder = files
+                        .first()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    format!("Распаковано файлов: {} → {}", files.len(), folder)
+                }
                 Err(e) => format!("Ошибка: {e}"),
             };
             refresh();

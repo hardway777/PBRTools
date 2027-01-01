@@ -12,12 +12,12 @@
 //! Presets stay generic (roles, not file names); files live in the slots for
 //! the current session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use pbr_core::{
     ChannelSource, Extraction, PackError, Plane, Preset, RecognitionResult, Recognizer, RuleSet,
-    SemanticRole, combine_planes, load_rgba, save_rgba,
+    SemanticRole, combine_planes, load_rgba, save_plane, save_rgba,
 };
 
 pub const CHANNEL_COUNT: usize = 4;
@@ -138,6 +138,26 @@ fn inverse_role(role: SemanticRole) -> Option<SemanticRole> {
         _ => None,
     }
 }
+
+/// File-name suffix used when unpacking a channel of this role
+/// (e.g. Roughness channel → `<name>_Roughness.png`).
+pub fn role_suffix(role: SemanticRole) -> &'static str {
+    match role {
+        SemanticRole::BaseColor => "BaseColor",
+        SemanticRole::AmbientOcclusion => "AO",
+        SemanticRole::Roughness => "Roughness",
+        SemanticRole::Metallic => "Metallic",
+        SemanticRole::Specular => "Specular",
+        SemanticRole::Glossiness => "Glossiness",
+        SemanticRole::Height => "Height",
+        SemanticRole::Normal => "Normal",
+        SemanticRole::Opacity => "Opacity",
+        SemanticRole::Emissive => "Emissive",
+        SemanticRole::Unknown => "Unknown",
+    }
+}
+
+const CHANNEL_LETTERS: [&str; CHANNEL_COUNT] = ["R", "G", "B", "A"];
 
 fn file_stem(path: &Path) -> Option<String> {
     path.file_stem()
@@ -642,6 +662,88 @@ impl AppState {
         Ok(output_path.to_path_buf())
     }
 
+    /// True when at least one channel has both a role and an assigned texture,
+    /// i.e. [`AppState::unpack`] has something to write.
+    pub fn has_unpackable(&self) -> bool {
+        (0..CHANNEL_COUNT).any(|channel| {
+            self.expected_role(channel).is_some() && self.slots[channel].path.is_some()
+        })
+    }
+
+    /// Unpack: for every channel that has a role and an assigned texture,
+    /// extract the chosen channel (with inversion, including Glossiness auto-
+    /// inversion) and write it as a separate 8-bit grayscale file named
+    /// `<source stem>_<RoleSuffix>.<ext>` into the output folder.
+    ///
+    /// The same source texture may be placed in several channels: each channel
+    /// then produces its own file according to its role and extraction.
+    pub fn unpack(&self) -> Result<Vec<PathBuf>, AppError> {
+        let folder = self.output_folder().ok_or(AppError::NoTextures)?;
+        let Some(preset) = self.active_preset() else {
+            return Err(AppError::BadPreset(self.active_preset));
+        };
+        let format = preset.output.format;
+
+        let mut cache: HashMap<usize, image::RgbaImage> = HashMap::new();
+        let mut written: HashSet<PathBuf> = HashSet::new();
+        let mut outputs = Vec::new();
+        std::fs::create_dir_all(&folder)?;
+
+        for channel in 0..CHANNEL_COUNT {
+            let mapping = preset.channels.get(channel).clone();
+            let ChannelSource::Role { role } = mapping.source else {
+                continue;
+            };
+            let Some(path) = self.slots[channel].path.clone() else {
+                continue;
+            };
+            if !cache.contains_key(&channel) {
+                let img = load_rgba(&path)?;
+                cache.insert(channel, img);
+            }
+            let img = &cache[&channel];
+            let invert = mapping.invert ^ self.slots[channel].auto_invert;
+            let plane = Plane::from_rgba(img, mapping.extract, invert);
+
+            let stem = file_stem(&path).unwrap_or_else(|| "texture".to_string());
+            let suffix = role_suffix(role);
+            let mut out = folder.join(format!(
+                "{}_{}.{}",
+                stem,
+                suffix,
+                format.extension()
+            ));
+            if written.contains(&out) {
+                out = folder.join(format!(
+                    "{}_{}_{}.{}",
+                    stem,
+                    suffix,
+                    CHANNEL_LETTERS[channel],
+                    format.extension()
+                ));
+            }
+            let mut counter = 2;
+            while written.contains(&out) {
+                out = folder.join(format!(
+                    "{}_{}_{}.{}",
+                    stem,
+                    suffix,
+                    counter,
+                    format.extension()
+                ));
+                counter += 1;
+            }
+            save_plane(&plane, &out, format)?;
+            written.insert(out.clone());
+            outputs.push(out);
+        }
+
+        if outputs.is_empty() {
+            return Err(AppError::NoTextures);
+        }
+        Ok(outputs)
+    }
+
     /// Save custom presets, the rule set and app state into a folder (JSON).
     pub fn save_settings(&self, dir: &Path) -> Result<(), AppError> {
         std::fs::create_dir_all(dir)?;
@@ -932,6 +1034,58 @@ mod tests {
         let idx = state.presets.len() - 1;
         assert!(state.remove_preset(idx).unwrap());
         assert_eq!(state.presets.len(), builtins);
+    }
+
+    #[test]
+    fn unpack_writes_one_gray_file_per_channel_with_role_suffixes() {
+        let dir = temp_dir("unpack");
+        let packed = dir.join("brick_ORMC.png");
+        RgbaImage::from_pixel(4, 4, image::Rgba([10, 120, 240, 200]))
+            .save(&packed)
+            .unwrap();
+        let out_dir = dir.join("unpacked");
+
+        let mut state = AppState::new();
+        let idx = preset_index(&state, "ORM +");
+        state.select_preset(idx).unwrap();
+        // The same packed texture goes into all four cells.
+        for channel in 0..4 {
+            state.assign_file(channel, &packed).unwrap();
+        }
+        // Each cell extracts its own channel; the alpha cell is also inverted.
+        state.set_channel_extract(0, Extraction::R).unwrap();
+        state.set_channel_extract(1, Extraction::G).unwrap();
+        state.set_channel_extract(2, Extraction::B).unwrap();
+        state.set_channel_extract(3, Extraction::A).unwrap();
+        state.set_channel_invert(3, true).unwrap();
+        state.set_output_dir(Some(out_dir.clone()));
+
+        assert!(state.has_unpackable());
+        let files = state.unpack().unwrap();
+        assert_eq!(files.len(), 4);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains(&"brick_ORMC_AO.png".to_string()));
+        assert!(names.contains(&"brick_ORMC_Roughness.png".to_string()));
+        assert!(names.contains(&"brick_ORMC_Metallic.png".to_string()));
+        assert!(names.contains(&"brick_ORMC_Specular.png".to_string()));
+        let gray = |name: &str| -> u8 {
+            let img = image::open(out_dir.join(name)).unwrap().to_luma8();
+            img.get_pixel(0, 0).0[0]
+        };
+        assert_eq!(gray("brick_ORMC_AO.png"), 10);
+        assert_eq!(gray("brick_ORMC_Roughness.png"), 120);
+        assert_eq!(gray("brick_ORMC_Metallic.png"), 240);
+        assert_eq!(gray("brick_ORMC_Specular.png"), 255 - 200); // inverted
+    }
+
+    #[test]
+    fn unpack_of_empty_channels_is_an_error() {
+        let mut state = AppState::new();
+        assert!(!state.has_unpackable());
+        assert!(matches!(state.unpack(), Err(AppError::NoTextures)));
     }
 
     #[test]

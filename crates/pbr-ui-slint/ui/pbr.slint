@@ -91,9 +91,9 @@ component Panel inherits Rectangle {
 export component MainWindow inherits Window {
     title: "PBR Tools — сборка PBR-текстур";
     icon: @image-url("../assets/icon.png");
-    preferred-width: 1180px;
+    preferred-width: 1040px;
     preferred-height: 720px;
-    min-width: 1080px;
+    min-width: 720px;
     min-height: 690px;
     background: #14161b;
     default-font-family: "Segoe UI";
@@ -113,6 +113,7 @@ export component MainWindow inherits Window {
     in property <bool> custom-output: false;
     in property <string> status: "";
     in property <bool> can-combine: false;
+    in property <bool> can-unpack: false;
 
     // ---- user actions ----
     callback add-files();
@@ -128,6 +129,7 @@ export component MainWindow inherits Window {
     callback choose-output-folder();
     callback reset-output-folder();
     callback combine();
+    callback unpack-texture();
     pure callback accept-drop(data-transfer) -> bool;
     pure callback drop-on-window(data-transfer) -> bool;
     pure callback drop-on-channel(int, data-transfer) -> bool;
@@ -480,6 +482,11 @@ export component MainWindow inherits Window {
                             overflow: elide;
                             visible: root.status != "";
                         }
+                    }
+                    ActionButton {
+                        label: "Распаковать текстуру";
+                        enabled: root.can-unpack;
+                        clicked => { root.unpack-texture(); }
                     }
                     ActionButton {
                         label: "Скомбинировать";

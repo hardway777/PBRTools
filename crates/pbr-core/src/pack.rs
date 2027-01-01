@@ -104,15 +104,18 @@ pub fn load_rgba(path: &Path) -> Result<RgbaImage, PackError> {
     })
 }
 
-/// Encode an RGBA image into the requested format (in memory).
-pub fn encode_rgba(img: &RgbaImage, format: OutputFormat) -> Result<Vec<u8>, PackError> {
-    let img_format = match format {
+fn image_format(format: OutputFormat) -> ImageFormat {
+    match format {
         OutputFormat::Png => ImageFormat::Png,
         OutputFormat::Tga => ImageFormat::Tga,
         OutputFormat::Tiff => ImageFormat::Tiff,
-    };
+    }
+}
+
+/// Encode an RGBA image into the requested format (in memory).
+pub fn encode_rgba(img: &RgbaImage, format: OutputFormat) -> Result<Vec<u8>, PackError> {
     let mut out = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(img.clone()).write_to(&mut out, img_format)?;
+    DynamicImage::ImageRgba8(img.clone()).write_to(&mut out, image_format(format))?;
     Ok(out.into_inner())
 }
 
@@ -121,6 +124,25 @@ pub fn save_rgba(img: &RgbaImage, path: &Path, format: OutputFormat) -> Result<(
     let bytes = encode_rgba(img, format)?;
     std::fs::write(path, bytes)
         .map_err(|e| PackError::Image(ImageError::IoError(e)))?;
+    Ok(())
+}
+
+/// Encode a single-channel plane as an 8-bit grayscale image (in memory).
+pub fn encode_plane(plane: &Plane, format: OutputFormat) -> Result<Vec<u8>, PackError> {
+    if plane.width == 0 || plane.height == 0 {
+        return Err(PackError::EmptyImage);
+    }
+    let img = image::GrayImage::from_raw(plane.width, plane.height, plane.data.clone())
+        .ok_or(PackError::EmptyImage)?;
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageLuma8(img).write_to(&mut out, image_format(format))?;
+    Ok(out.into_inner())
+}
+
+/// Save a single-channel plane as an 8-bit grayscale image.
+pub fn save_plane(plane: &Plane, path: &Path, format: OutputFormat) -> Result<(), PackError> {
+    let bytes = encode_plane(plane, format)?;
+    std::fs::write(path, bytes).map_err(|e| PackError::Image(ImageError::IoError(e)))?;
     Ok(())
 }
 
@@ -181,6 +203,35 @@ mod tests {
         assert_eq!(decoded.dimensions(), (2, 1));
         assert_eq!(decoded.get_pixel(0, 0).0, [1, 2, 3, 4]);
         assert_eq!(decoded.get_pixel(1, 0).0, [250, 251, 252, 253]);
+    }
+
+    #[test]
+    fn gray_plane_png_roundtrip_keeps_single_channel() {
+        let plane = Plane { width: 2, height: 1, data: vec![0, 173] };
+        let bytes = encode_plane(&plane, OutputFormat::Png).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert!(matches!(decoded, DynamicImage::ImageLuma8(_)));
+        let gray = decoded.to_luma8();
+        assert_eq!(gray.dimensions(), (2, 1));
+        assert_eq!(gray.get_pixel(0, 0).0[0], 0);
+        assert_eq!(gray.get_pixel(1, 0).0[0], 173);
+    }
+
+    #[test]
+    fn gray_plane_tga_and_tiff_roundtrip() {
+        let plane = Plane { width: 2, height: 1, data: vec![7, 200] };
+        let tga = encode_plane(&plane, OutputFormat::Tga).unwrap();
+        let dec = image::load_from_memory_with_format(&tga, ImageFormat::Tga)
+            .unwrap()
+            .to_luma8();
+        assert_eq!(dec.get_pixel(0, 0).0[0], 7);
+        assert_eq!(dec.get_pixel(1, 0).0[0], 200);
+        let tiff = encode_plane(&plane, OutputFormat::Tiff).unwrap();
+        let dec = image::load_from_memory_with_format(&tiff, ImageFormat::Tiff)
+            .unwrap()
+            .to_luma8();
+        assert_eq!(dec.get_pixel(0, 0).0[0], 7);
+        assert_eq!(dec.get_pixel(1, 0).0[0], 200);
     }
 
     #[test]
