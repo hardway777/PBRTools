@@ -148,6 +148,7 @@ impl Default for NormalMapParams {
 
 pub const MAX_RADIUS: u32 = 8;
 pub const MAX_SMOOTHING: u32 = 8;
+pub const MIN_STRENGTH: f32 = 0.01;
 pub const MIN_STRENGTH_MAX: f32 = 0.5;
 pub const MAX_STRENGTH_MAX: f32 = 50.0;
 pub const MIN_DEBAND_STRENGTH: f32 = 1.0;
@@ -177,7 +178,7 @@ impl NormalMapParams {
             Self::default().strength_max
         };
         p.strength = if p.strength.is_finite() {
-            p.strength.clamp(0.1, p.strength_max)
+            p.strength.clamp(MIN_STRENGTH, p.strength_max)
         } else {
             1.0
         };

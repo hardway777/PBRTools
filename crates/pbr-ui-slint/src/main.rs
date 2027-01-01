@@ -537,7 +537,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_nm_radius_index((params.radius.clamp(1, MAX_RADIUS) - 1) as i32);
             ui.set_nm_smooth_index(params.smoothing.min(MAX_SMOOTHING) as i32);
             ui.set_nm_strength(params.strength);
-            ui.set_nm_strength_label(format!("{:.1}", params.strength).into());
+            ui.set_nm_strength_label(format!("{:.2}", params.strength).into());
             ui.set_nm_strength_max(params.strength_max);
             // The limit field is edited by the user, so only overwrite its text
             // when the field is not focused and the text no longer represents
@@ -1281,7 +1281,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let refresh = refresh.clone();
         move |value: f32| {
             let max = state.borrow().normal_params.strength_max;
-            state.borrow_mut().normal_params.strength = value.clamp(0.1, max);
+            state.borrow_mut().normal_params.strength = value.clamp(pbr_core::MIN_STRENGTH, max);
             save();
             refresh();
         }
