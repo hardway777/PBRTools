@@ -89,7 +89,7 @@ component Panel inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
-    title: "PBR Tools — сборка PBR-текстур";
+    title: "PBR Tools — работа с текстурами";
     icon: @image-url("../assets/icon.png");
     preferred-width: 1040px;
     preferred-height: 720px;
@@ -165,7 +165,7 @@ export component MainWindow inherits Window {
                     color: #f2f4f8;
                 }
                 Text {
-                    text: "сборка каналов из PBR-текстур";
+                    text: "универсальная программа для работы с текстурами";
                     font-size: 11px;
                     color: #8b93a1;
                 }
@@ -194,6 +194,7 @@ export component MainWindow inherits Window {
                     }
                     ComboBox {
                         height: 30px;
+                        min-width: 0px;
                         horizontal-stretch: 1;
                         model: root.presets;
                         current-index: root.current-preset;
@@ -375,6 +376,8 @@ export component MainWindow inherits Window {
                         Text { text: "Источник"; font-size: 10px; color: #7f8796; }
                         ComboBox {
                             height: 30px;
+                            min-width: 0px;
+                            width: 100%;
                             model: root.kinds;
                             current-index: card.kind;
                             selected(value) => { root.set-kind(i, value); }
@@ -386,6 +389,8 @@ export component MainWindow inherits Window {
                         Text { text: "Роль текстуры"; font-size: 10px; color: #7f8796; }
                         ComboBox {
                             height: 30px;
+                            min-width: 0px;
+                            width: 100%;
                             model: root.roles;
                             current-index: card.role-index;
                             selected(value) => { root.set-role(i, value); }
@@ -397,6 +402,8 @@ export component MainWindow inherits Window {
                         Text { text: "Что взять из текстуры"; font-size: 10px; color: #7f8796; }
                         ComboBox {
                             height: 30px;
+                            min-width: 0px;
+                            width: 100%;
                             model: root.extracts;
                             current-index: card.extract-index;
                             selected(value) => { root.set-extract(i, value); }
