@@ -161,6 +161,31 @@ pub fn render_crop_preview(
     })
 }
 
+/// Interface language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Ru,
+    En,
+}
+
+impl Language {
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::Ru => "ru",
+            Language::En => "en",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Language {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" | "англ" | "английский" => Language::En,
+            _ => Language::Ru,
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct PersistedState {
     #[serde(default)]
@@ -175,6 +200,8 @@ struct PersistedState {
     normal_params: NormalMapParams,
     #[serde(default)]
     active_normal_preset: usize,
+    #[serde(default)]
+    language: Language,
 }
 
 /// Render a normal map from a height-map file and save it as PNG.
@@ -260,6 +287,8 @@ pub struct AppState {
     pub normal_presets: Vec<NormalPreset>,
     /// Index of the selected normal-map preset.
     pub active_normal_preset: usize,
+    /// Interface language (persisted in state.json).
+    pub language: Language,
 }
 
 impl AppState {
@@ -277,6 +306,7 @@ impl AppState {
             normal_params: NormalMapParams::default(),
             normal_presets: NormalPreset::builtins(),
             active_normal_preset: 0,
+            language: Language::Ru,
         }
     }
 
@@ -352,6 +382,11 @@ impl AppState {
         let active = self.active_normal_preset;
         self.select_normal_preset(active)?;
         Ok(true)
+    }
+
+    /// Switch the interface language.
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
     }
 
     /// Set the upper limit of the strength slider; the current strength is
@@ -980,6 +1015,7 @@ impl AppState {
             height_maps: self.height_maps.clone(),
             normal_params: self.normal_params.clone(),
             active_normal_preset: self.active_normal_preset,
+            language: self.language,
         };
         std::fs::write(
             dir.join("state.json"),
@@ -1027,6 +1063,7 @@ impl AppState {
             if let Ok(data) = std::fs::read_to_string(&state_path) {
                 if let Ok(state) = serde_json::from_str::<PersistedState>(&data) {
                     self.output_dir = state.output_dir;
+                    self.language = state.language;
                     self.height_maps = state.height_maps;
                     if let Some(single) = state.height_map {
                         if !self
@@ -1340,11 +1377,13 @@ mod tests {
     fn settings_roundtrip() {
         let dir = temp_dir("settings");
         let mut state = AppState::new();
+        assert_eq!(state.language, Language::Ru);
         let mut custom = Preset::orm();
         custom.builtin = false;
         custom.name = "My ORM".to_string();
         state.add_preset(custom);
         state.set_output_dir(Some(dir.join("out")));
+        state.set_language(Language::En);
         state.save_settings(&dir).unwrap();
 
         let mut other = AppState::new();
@@ -1352,6 +1391,7 @@ mod tests {
         assert!(other.presets.iter().any(|p| p.name == "My ORM"));
         assert!(!other.presets.iter().find(|p| p.name == "My ORM").unwrap().builtin);
         assert_eq!(other.output_dir, Some(dir.join("out")));
+        assert_eq!(other.language, Language::En);
         assert!(other.height_maps.is_empty());
         assert_eq!(other.normal_params, NormalMapParams::default());
     }
@@ -1512,6 +1552,7 @@ mod tests {
             height_maps: Vec::new(),
             normal_params: NormalMapParams::default(),
             active_normal_preset: 0,
+            language: Language::Ru,
         };
         std::fs::write(
             dir.join("state.json"),

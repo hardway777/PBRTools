@@ -6,6 +6,8 @@
 
 slint::include_modules!();
 
+mod i18n;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -87,7 +89,10 @@ fn extract_index(e: Extraction) -> i32 {
 }
 
 fn combo_index(labels: &[&str], value: &str) -> Option<i32> {
-    labels.iter().position(|l| *l == value).map(|i| i as i32)
+    labels
+        .iter()
+        .position(|l| i18n::t(l) == value)
+        .map(|i| i as i32)
 }
 
 fn settings_dir() -> PathBuf {
@@ -247,11 +252,17 @@ fn string_model(items: &[String]) -> ModelRc<SharedString> {
 }
 
 fn method_labels() -> Vec<String> {
-    NormalMethod::ALL.iter().map(|m| m.name().to_string()).collect()
+    NormalMethod::ALL
+        .iter()
+        .map(|m| i18n::t(m.name()))
+        .collect()
 }
 
 fn format_labels() -> Vec<String> {
-    NormalFormat::ALL.iter().map(|f| f.name().to_string()).collect()
+    NormalFormat::ALL
+        .iter()
+        .map(|f| i18n::t(f.name()))
+        .collect()
 }
 
 fn radius_labels() -> Vec<String> {
@@ -261,7 +272,7 @@ fn radius_labels() -> Vec<String> {
 }
 
 fn smooth_labels() -> Vec<String> {
-    let mut v = vec!["Выкл".to_string()];
+    let mut v = vec![i18n::t("Выкл")];
     v.extend((1..=MAX_SMOOTHING).map(|r| r.to_string()));
     v
 }
@@ -336,7 +347,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let view = Rc::new(RefCell::new(ViewState::default()));
     let thumbs: Rc<RefCell<HashMap<PathBuf, Image>>> = Rc::new(RefCell::new(HashMap::new()));
     let settings = settings_dir();
+    let settings_for_ui = settings.clone();
     let _ = state.borrow_mut().load_settings(&settings);
+    i18n::set_lang(state.borrow().language.into());
+    i18n::apply_window_texts(&ui, i18n::lang());
 
     // Decoding large height maps for grid thumbnails must not run on the UI
     // thread, otherwise the window freezes while scrolling a batch.
@@ -406,6 +420,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let shown_presets = shown_presets.clone();
         let shown_nm_presets = shown_nm_presets.clone();
         let thumb_req_tx = thumb_req_tx.clone();
+        let settings_for_ui = settings_for_ui.clone();
         move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
@@ -417,21 +432,21 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_roles(ModelRc::from(
                 ROLE_LABELS
                     .iter()
-                    .map(|s| SharedString::from(*s))
+                    .map(|s| SharedString::from(i18n::t(s)))
                     .collect::<Vec<_>>()
                     .as_slice(),
             ));
             ui.set_extracts(ModelRc::from(
                 EXTRACT_LABELS
                     .iter()
-                    .map(|s| SharedString::from(*s))
+                    .map(|s| SharedString::from(i18n::t(s)))
                     .collect::<Vec<_>>()
                     .as_slice(),
             ));
             ui.set_kinds(ModelRc::from(
                 KIND_LABELS
                     .iter()
-                    .map(|s| SharedString::from(*s))
+                    .map(|s| SharedString::from(i18n::t(s)))
                     .collect::<Vec<_>>()
                     .as_slice(),
             ));
@@ -445,14 +460,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     *shown = preset_names.clone();
                     let presets: Vec<SharedString> = shown
                         .iter()
-                        .map(|n| SharedString::from(n.as_str()))
+                        .map(|n| SharedString::from(i18n::t(n)))
                         .collect();
                     ui.set_presets(ModelRc::from(presets.as_slice()));
                 }
             }
             ui.set_current_preset(state.active_preset as i32);
             if let Some(preset) = state.active_preset() {
-                ui.set_preset_description(preset.description.as_str().into());
+                ui.set_preset_description(i18n::t(preset.description.as_str()).into());
                 ui.set_current_preset_builtin(preset.builtin);
             }
 
@@ -497,26 +512,30 @@ fn main() -> Result<(), slint::PlatformError> {
                         .unwrap_or_default();
                     let texture_name = slot
                         .file_name()
-                        .unwrap_or_else(|| "Текстура не выбрана".to_string());
+                        .unwrap_or_else(|| i18n::t("Текстура не выбрана"));
                     let texture_role = match (&slot.path, slot.role) {
                         (None, _) => String::new(),
-                        (Some(_), SemanticRole::Unknown) => "роль не распознана".to_string(),
+                        (Some(_), SemanticRole::Unknown) => i18n::t("роль не распознана"),
                         (Some(_), role) => {
-                            let mut text = format!(
+                            let mut text = i18n::tf(
                                 "распознано: {} · {:.0}%",
-                                role_label(role),
-                                slot.confidence * 100.0
+                                &[
+                                    i18n::t(role_label(role)),
+                                    format!("{:.0}", slot.confidence * 100.0),
+                                ],
                             );
                             if slot.auto_invert {
-                                text.push_str(" · авто-инверсия");
+                                text.push_str(&i18n::t(" · авто-инверсия"));
                             }
                             text
                         }
                     };
                     let role_title = match &mapping.source {
-                        ChannelSource::Role { role } => role_label(*role).to_string(),
-                        ChannelSource::Constant { value } => format!("Константа {:.1}", value),
-                        ChannelSource::Unbound => "Канал не задан".to_string(),
+                        ChannelSource::Role { role } => i18n::t(role_label(*role)),
+                        ChannelSource::Constant { value } => {
+                            i18n::tf("Константа {:.1}", &[format!("{value:.1}")])
+                        }
+                        ChannelSource::Unbound => i18n::t("Канал не задан"),
                     };
                     let placeholder = match kind {
                         0 => "—",
@@ -555,10 +574,11 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_custom_output(custom);
             let folder_text = match (&state.output_dir, state.output_folder()) {
                 (Some(dir), _) => dir.display().to_string(),
-                (None, Some(folder)) => {
-                    format!("Рядом с первой текстурой ({})", folder.display())
-                }
-                (None, None) => "Рядом с первой текстурой".to_string(),
+                (None, Some(folder)) => i18n::tf(
+                    "Рядом с первой текстурой ({})",
+                    &[folder.display().to_string()],
+                ),
+                (None, None) => i18n::t("Рядом с первой текстурой"),
             };
             ui.set_output_folder_text(folder_text.into());
 
@@ -612,6 +632,11 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_nm_normalize(params.normalize);
             ui.set_nm_height_in_alpha(params.height_in_alpha);
             ui.set_nm_deband(params.deband);
+            ui.set_settings_dir(settings_for_ui.display().to_string().into());
+            ui.set_language_index(match state.language {
+                pbr_app::Language::Ru => 0,
+                pbr_app::Language::En => 1,
+            });
             ui.set_nm_deband_strength(params.deband_strength);
             ui.set_nm_deband_strength_label(format!("{:.0}", params.deband_strength).into());
             ui.set_nm_deband_threshold(params.deband_threshold);
@@ -629,7 +654,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     *shown = nm_names.clone();
                     let items: Vec<SharedString> = shown
                         .iter()
-                        .map(|n| SharedString::from(n.as_str()))
+                        .map(|n| SharedString::from(i18n::t(n)))
                         .collect();
                     ui.set_nm_presets(ModelRc::from(items.as_slice()));
                 }
@@ -641,7 +666,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(p) = state.normal_presets.get(pidx) {
                 ui.set_nm_preset_builtin(p.builtin);
                 if view.nm_preset_name_shown.get() != Some(pidx) {
-                    ui.set_nm_preset_name(p.name.as_str().into());
+                    ui.set_nm_preset_name(i18n::t(p.name.as_str()).into());
                     view.nm_preset_name_shown.set(Some(pidx));
                 }
             }
@@ -743,16 +768,16 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_nm_cards(ModelRc::from(cards.as_slice()));
 
             let header = if count == 0 {
-                "Карта высоты ещё не выбрана".to_string()
+                i18n::t("Карта высоты ещё не выбрана")
             } else if view.nm_running {
                 let cur = view.nm_current.map(|c| c + 1).unwrap_or(0);
-                format!("Идёт обработка: {} из {}", cur, count)
+                i18n::tf("Идёт обработка: {} из {}", &[cur.to_string(), count.to_string()])
             } else {
-                let mut text = format!("Файлов в списке: {}", count);
+                let mut text = i18n::tf("Файлов в списке: {}", &[count.to_string()]);
                 if view.nm_done > 0 || view.nm_failed > 0 {
-                    text.push_str(&format!(" · готово: {}", view.nm_done));
+                    text.push_str(&i18n::tf(" · готово: {}", &[view.nm_done.to_string()]));
                     if view.nm_failed > 0 {
-                        text.push_str(&format!(", с ошибкой: {}", view.nm_failed));
+                        text.push_str(&i18n::tf(", с ошибкой: {}", &[view.nm_failed.to_string()]));
                     }
                 }
                 text
@@ -806,15 +831,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let refresh = refresh.clone();
         move || {
             if let Some(paths) = rfd::FileDialog::new()
-                .add_filter("Текстуры", &IMAGE_EXTENSIONS)
+                .add_filter(&i18n::t("Текстуры"), &IMAGE_EXTENSIONS)
                 .pick_files()
             {
                 let res = state.borrow_mut().assign_files_auto(paths);
-                let mut status = format!("Размещено файлов: {}", res.assigned.len());
+                let mut status =
+                    i18n::tf("Размещено файлов: {}", &[res.assigned.len().to_string()]);
                 if !res.unplaced.is_empty() {
-                    status.push_str(&format!(
+                    status.push_str(&i18n::tf(
                         ", не размещено: {} (нет подходящего канала в пресете)",
-                        res.unplaced.len()
+                        &[res.unplaced.len().to_string()],
                     ));
                 }
                 view.borrow_mut().status = status;
@@ -829,14 +855,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let refresh = refresh.clone();
         move |channel| {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Текстуры", &IMAGE_EXTENSIONS)
+                .add_filter(&i18n::t("Текстуры"), &IMAGE_EXTENSIONS)
                 .pick_file()
             {
                 let result = state
                     .borrow_mut()
                     .assign_file(channel.max(0) as usize, path);
                 if let Err(e) = result {
-                    view.borrow_mut().status = format!("Ошибка: {e}");
+                    view.borrow_mut().status = i18n::tf("Ошибка: {e}", &[e.to_string()]);
                 } else {
                     view.borrow_mut().status.clear();
                 }
@@ -872,17 +898,21 @@ fn main() -> Result<(), slint::PlatformError> {
                     match st.assign_file(channel, &paths[0]) {
                         Ok(result) => {
                             if result.role == SemanticRole::Unknown {
-                                status = "Файл назначен, роль не распознана — используется как есть"
-                                    .to_string();
+                                status = i18n::t(
+                                    "Файл назначен, роль не распознана — используется как есть",
+                                );
                             }
                         }
-                        Err(e) => status = format!("Ошибка: {e}"),
+                        Err(e) => status = i18n::tf("Ошибка: {e}", &[e.to_string()]),
                     }
                 } else if !paths.is_empty() {
                     let res = st.assign_files_auto(paths);
-                    status = format!("Размещено файлов: {}", res.assigned.len());
+                    status = i18n::tf("Размещено файлов: {}", &[res.assigned.len().to_string()]);
                     if !res.unplaced.is_empty() {
-                        status.push_str(&format!(", не размещено: {}", res.unplaced.len()));
+                        status.push_str(&i18n::tf(
+                            ", не размещено: {}",
+                            &[res.unplaced.len().to_string()],
+                        ));
                     }
                 }
             }
@@ -903,11 +933,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     "Подходящих изображений в перетаскивании нет".to_string();
             } else {
                 let res = state.borrow_mut().assign_files_auto(paths);
-                let mut status = format!("Размещено файлов: {}", res.assigned.len());
+                let mut status =
+                    i18n::tf("Размещено файлов: {}", &[res.assigned.len().to_string()]);
                 if !res.unplaced.is_empty() {
-                    status.push_str(&format!(
+                    status.push_str(&i18n::tf(
                         ", не размещено: {} (нет подходящего канала в пресете)",
-                        res.unplaced.len()
+                        &[res.unplaced.len().to_string()],
                     ));
                 }
                 view.borrow_mut().status = status;
@@ -980,7 +1011,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .borrow()
                 .presets
                 .iter()
-                .position(|p| p.name == value.as_str());
+                .position(|p| i18n::t(&p.name) == value.as_str());
             if let Some(index) = index {
                 let _ = state.borrow_mut().select_preset(index);
             }
@@ -1000,10 +1031,10 @@ fn main() -> Result<(), slint::PlatformError> {
             match removed {
                 Ok(true) => {
                     save();
-                    status = "Пресет удалён".to_string();
+                    status = i18n::t("Пресет удалён");
                 }
-                Ok(false) => status = "Встроенный пресет удалить нельзя".to_string(),
-                Err(e) => status = format!("Ошибка: {e}"),
+                Ok(false) => status = i18n::t("Встроенный пресет удалить нельзя"),
+                Err(e) => status = i18n::tf("Ошибка: {e}", &[e.to_string()]),
             }
             view.borrow_mut().status = status;
             refresh();
@@ -1029,9 +1060,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     copy.builtin = false;
                     st.add_preset(copy);
                     if let Err(e) = st.save_settings(&settings) {
-                        status = format!("Не удалось сохранить настройки: {e}");
+                        status = i18n::tf("Не удалось сохранить настройки: {e}", &[e.to_string()]);
                     } else {
-                        status = format!("Пресет «{name}» сохранён");
+                        status = i18n::tf("Пресет «{name}» сохранён", &[name.clone()]);
                     }
                 }
             }
@@ -1052,7 +1083,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                 state.borrow_mut().set_output_dir(Some(dir));
                 save();
-                view.borrow_mut().status = "Папка вывода изменена".to_string();
+                view.borrow_mut().status = i18n::t("Папка вывода изменена");
                 refresh();
             }
         }
@@ -1067,7 +1098,7 @@ fn main() -> Result<(), slint::PlatformError> {
             state.borrow_mut().set_output_dir(None);
             save();
             view.borrow_mut().status =
-                "Результат сохраняется рядом с первой текстурой".to_string();
+                i18n::t("Результат сохраняется рядом с первой текстурой");
             refresh();
         }
     });
@@ -1088,8 +1119,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             };
             view.borrow_mut().status = match result {
-                Ok(path) => format!("Готово: {path}"),
-                Err(e) => format!("Ошибка: {e}"),
+                Ok(path) => i18n::tf("Готово: {path}", &[path]),
+                Err(e) => i18n::tf("Ошибка: {e}", &[e.to_string()]),
             };
             refresh();
         }
@@ -1108,9 +1139,12 @@ fn main() -> Result<(), slint::PlatformError> {
                         .and_then(|p| p.parent())
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
-                    format!("Распаковано файлов: {} → {}", files.len(), folder)
+                    i18n::tf(
+                        "Распаковано файлов: {} → {}",
+                        &[files.len().to_string(), folder],
+                    )
                 }
-                Err(e) => format!("Ошибка: {e}"),
+                Err(e) => i18n::tf("Ошибка: {e}", &[e.to_string()]),
             };
             refresh();
         }
@@ -1143,15 +1177,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 v.nm_status = if total == 0 {
                     String::new()
                 } else if added.is_empty() {
-                    "Все файлы уже в списке".to_string()
+                    i18n::t("Все файлы уже в списке")
                 } else if dup > 0 {
-                    format!(
+                    i18n::tf(
                         "Добавлено файлов: {}, дубликатов пропущено: {}",
-                        added.len(),
-                        dup
+                        &[added.len().to_string(), dup.to_string()],
                     )
                 } else {
-                    format!("Добавлено файлов: {}", added.len())
+                    i18n::tf("Добавлено файлов: {}", &[added.len().to_string()])
                 };
             }
             if !added.is_empty() {
@@ -1165,7 +1198,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let add = add_height_paths.clone();
         move || {
             if let Some(paths) = rfd::FileDialog::new()
-                .add_filter("Карта высоты", &IMAGE_EXTENSIONS)
+                .add_filter(&i18n::t("Карта высоты"), &IMAGE_EXTENSIONS)
                 .pick_files()
             {
                 add(paths);
@@ -1425,7 +1458,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .borrow()
                 .normal_presets
                 .iter()
-                .position(|p| p.name == value.as_str());
+                .position(|p| i18n::t(&p.name) == value.as_str());
             if let Some(index) = index {
                 let _ = state.borrow_mut().select_normal_preset(index);
             }
@@ -1447,9 +1480,9 @@ fn main() -> Result<(), slint::PlatformError> {
             view.borrow_mut().nm_status = match res {
                 Ok(_) => {
                     save();
-                    format!("Пресет «{name}» сохранён")
+                    i18n::tf("Пресет «{name}» сохранён", &[name.clone()])
                 }
-                Err(e) => format!("Ошибка: {e}"),
+                Err(e) => i18n::tf("Ошибка: {e}", &[e.to_string()]),
             };
             refresh();
         }
@@ -1469,9 +1502,9 @@ fn main() -> Result<(), slint::PlatformError> {
             view.borrow_mut().nm_status = match res {
                 Ok(()) => {
                     save();
-                    format!("Пресет переименован в «{name}»")
+                    i18n::tf("Пресет переименован в «{name}»", &[name.clone()])
                 }
-                Err(e) => format!("Ошибка: {e}"),
+                Err(e) => i18n::tf("Ошибка: {e}", &[e.to_string()]),
             };
             refresh();
         }
@@ -1488,10 +1521,10 @@ fn main() -> Result<(), slint::PlatformError> {
             view.borrow_mut().nm_status = match res {
                 Ok(true) => {
                     save();
-                    "Пресет удалён".to_string()
+                    i18n::t("Пресет удалён")
                 }
-                Ok(false) => "Встроенный пресет удалить нельзя".to_string(),
-                Err(e) => format!("Ошибка: {e}"),
+                Ok(false) => i18n::t("Встроенный пресет удалить нельзя"),
+                Err(e) => i18n::tf("Ошибка: {e}", &[e.to_string()]),
             };
             refresh();
         }
@@ -1527,12 +1560,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 let generation = v.viewer.generation + 1;
                 v.viewer = ViewerState {
                     open: true,
-                    title: format!("{name} — карта нормалей"),
-                    modes: vec!["Исходник".to_string(), "Результат".to_string()],
+                    title: i18n::tf("{name} — карта нормалей", &[name]),
+                    modes: vec![i18n::t("Исходник"), i18n::t("Результат")],
                     active: 1,
                     keys: vec![height.clone(), normal.clone()],
                     images: vec![None, None],
-                    empty_text: "Загрузка…".to_string(),
+                    empty_text: i18n::t("Загрузка…"),
                     generation,
                 };
             }
@@ -1555,7 +1588,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     .map(|p| (p.clone(), st.normal_params.clone()))
             };
             let Some((path, params)) = first else {
-                view.borrow_mut().nm_status = "Сначала добавьте карты высоты".to_string();
+                view.borrow_mut().nm_status = i18n::t("Сначала добавьте карты высоты");
                 refresh();
                 return;
             };
@@ -1569,16 +1602,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 let generation = v.viewer.generation + 1;
                 v.viewer = ViewerState {
                     open: true,
-                    title: format!("{name} — предпросмотр"),
+                    title: i18n::tf("{name} — предпросмотр", &[name]),
                     modes: vec![
-                        "Исходник".to_string(),
-                        "После обработки".to_string(),
-                        "Карта нормалей".to_string(),
+                        i18n::t("Исходник"),
+                        i18n::t("После обработки"),
+                        i18n::t("Карта нормалей"),
                     ],
                     active: 2,
                     keys: Vec::new(),
                     images: vec![None, None, None],
-                    empty_text: "Готовится предпросмотр…".to_string(),
+                    empty_text: i18n::t("Готовится предпросмотр…"),
                     generation,
                 };
                 generation
@@ -1612,6 +1645,58 @@ fn main() -> Result<(), slint::PlatformError> {
         let refresh = refresh.clone();
         move || {
             view.borrow_mut().viewer.open = false;
+            refresh();
+        }
+    });
+
+    ui.on_open_settings({
+        let ui_weak = ui.as_weak();
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_open(true);
+            }
+        }
+    });
+
+    ui.on_close_settings({
+        let ui_weak = ui.as_weak();
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_open(false);
+            }
+        }
+    });
+
+    ui.on_set_language({
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let view = view.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        let shown_presets = shown_presets.clone();
+        let shown_nm_presets = shown_nm_presets.clone();
+        move |index: i32| {
+            let language = if index == 1 {
+                pbr_app::Language::En
+            } else {
+                pbr_app::Language::Ru
+            };
+            state.borrow_mut().set_language(language);
+            i18n::set_lang(language.into());
+            save();
+            // Re-push every translated list and label on the next refresh.
+            shown_presets.borrow_mut().clear();
+            shown_nm_presets.borrow_mut().clear();
+            {
+                let mut v = view.borrow_mut();
+                v.nm_preset_name_shown.set(None);
+                v.status.clear();
+                v.nm_status.clear();
+                v.viewer.open = false;
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                i18n::apply_window_texts(&ui, i18n::lang());
+            }
             refresh();
         }
     });
@@ -1681,7 +1766,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     .collect()
             };
             if jobs.is_empty() {
-                view.borrow_mut().nm_status = "Сначала добавьте карты высоты".into();
+                view.borrow_mut().nm_status = i18n::t("Сначала добавьте карты высоты").into();
                 refresh();
                 return;
             }
@@ -1720,7 +1805,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 v.nm_errors.clear();
                 v.nm_errors.resize(total, String::new());
                 v.nm_events = Some(rx);
-                v.nm_status = format!("Обработка: 0 из {total}");
+                v.nm_status = i18n::tf("Обработка: 0 из {total}", &[total.to_string()]);
             }
             refresh();
         }
@@ -1795,7 +1880,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             dirty = true;
                         }
                         Err(e) => {
-                            v.viewer.empty_text = format!("Ошибка: {e}");
+                            v.viewer.empty_text = i18n::tf("Ошибка: {e}", &[e.to_string()]);
                             dirty = true;
                         }
                     }
@@ -1814,7 +1899,10 @@ fn main() -> Result<(), slint::PlatformError> {
                                         *s = 1;
                                     }
                                     v.nm_current = Some(i);
-                                    v.nm_status = format!("Обработка: {} из {total}", i + 1);
+                                    v.nm_status = i18n::tf(
+                                        "Обработка: {} из {total}",
+                                        &[(i + 1).to_string(), total.to_string()],
+                                    );
                                     dirty = true;
                                 }
                                 Ok(NmEvent::Done(i, res)) => {
@@ -1854,11 +1942,18 @@ fn main() -> Result<(), slint::PlatformError> {
                                         .map(|p| p.display().to_string())
                                         .unwrap_or_default();
                                     v.nm_status = if v.nm_failed == 0 {
-                                        format!("Готово: файлов {} → {}", v.nm_done, folder)
+                                        i18n::tf(
+                                            "Готово: файлов {} → {}",
+                                            &[v.nm_done.to_string(), folder.clone()],
+                                        )
                                     } else {
-                                        format!(
+                                        i18n::tf(
                                             "Готово: {}, с ошибкой: {} → {}",
-                                            v.nm_done, v.nm_failed, folder
+                                            &[
+                                                v.nm_done.to_string(),
+                                                v.nm_failed.to_string(),
+                                                folder.clone(),
+                                            ],
                                         )
                                     };
                                     dirty = true;
@@ -1868,7 +1963,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                                     keep = false;
                                     v.nm_running = false;
-                                    v.nm_status = "Ошибка: поток генерации завершился".into();
+                                    v.nm_status = i18n::t("Ошибка: поток генерации завершился").into();
                                     dirty = true;
                                     break;
                                 }

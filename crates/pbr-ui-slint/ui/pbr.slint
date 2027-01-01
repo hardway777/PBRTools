@@ -1,5 +1,71 @@
 import { ComboBox, LineEdit } from "std-widgets.slint";
 
+export global Tr {
+    in-out property <string> s0: "8- и 16-битные PNG/TGA/TIFF (16 бит предпочтительнее — меньше ступенек на градиентах). Перетаскивание добавляет файлы в список, дубликаты игнорируются.";
+    in-out property <string> s1: "PBR Tools — работа с текстурами";
+    in-out property <string> s2: "Выбрать папку…";
+    in-out property <string> s3: "Высоту в альфа-канал";
+    in-out property <string> s4: "Генерация…";
+    in-out property <string> s5: "Добавить файлы…";
+    in-out property <string> s6: "Добавьте карты высоты кнопкой сверху, перетащите их в окно или на список — здесь появятся эскизы. Каждая карта превратится в <имя>_Normal.png.";
+    in-out property <string> s7: "Загрузка…";
+    in-out property <string> s8: "Закрыть";
+    in-out property <string> s9: "Идёт генерация…";
+    in-out property <string> s10: "Изменения параметров применяются сразу; чтобы сохранить их в пресете, задайте имя и нажмите «Сохранить» (встроенный пресет защищён).";
+    in-out property <string> s11: "Имя нового пресета";
+    in-out property <string> s12: "Имя пресета";
+    in-out property <string> s13: "Инверсия";
+    in-out property <string> s14: "Инверсия высоты";
+    in-out property <string> s15: "Источник";
+    in-out property <string> s16: "Каналы";
+    in-out property <string> s17: "Карта высоты не выбрана";
+    in-out property <string> s18: "Карта нормалей";
+    in-out property <string> s19: "Карта нормалей из карты высоты";
+    in-out property <string> s20: "Куда сохранять";
+    in-out property <string> s21: "Метод";
+    in-out property <string> s22: "Настройки";
+    in-out property <string> s23: "Нормализация яркости";
+    in-out property <string> s24: "Открыть";
+    in-out property <string> s25: "Открыть папку";
+    in-out property <string> s26: "Очистить список";
+    in-out property <string> s27: "Папка вывода";
+    in-out property <string> s28: "Папка настроек";
+    in-out property <string> s29: "Переименовать";
+    in-out property <string> s30: "Порог границ";
+    in-out property <string> s31: "Предпросмотр";
+    in-out property <string> s32: "Пресет";
+    in-out property <string> s33: "Пресеты нормалей";
+    in-out property <string> s34: "Размер свёртки";
+    in-out property <string> s35: "Распаковать текстуру";
+    in-out property <string> s36: "Результат: ";
+    in-out property <string> s37: "Результат: —";
+    in-out property <string> s38: "Роль текстуры";
+    in-out property <string> s39: "Русский";
+    in-out property <string> s40: "Рядом с текстурой";
+    in-out property <string> s41: "Сгенерировать карту нормалей";
+    in-out property <string> s42: "Сгенерировать карты нормалей";
+    in-out property <string> s43: "Сглаживание";
+    in-out property <string> s44: "Сила";
+    in-out property <string> s45: "Сила сглаживания";
+    in-out property <string> s46: "Скомбинировать";
+    in-out property <string> s47: "Сохранить";
+    in-out property <string> s48: "Сохранить как пресет";
+    in-out property <string> s49: "Удалить";
+    in-out property <string> s50: "Умное сглаживание (дезеринг)";
+    in-out property <string> s51: "Формат нормалей";
+    in-out property <string> s52: "Что взять из текстуры";
+    in-out property <string> s53: "Язык интерфейса";
+    in-out property <string> s54: "или перетащите файл";
+    in-out property <string> s55: "или перетащите файлы";
+    in-out property <string> s56: "обработка";
+    in-out property <string> s57: "предел";
+    in-out property <string> s58: "роль не распознана";
+    in-out property <string> s59: "сглаживает плавные участки, не переходя через резкие перепады";
+    in-out property <string> s60: "убирает ступеньки на плавных градиентах, сохраняя чёткие грани";
+    in-out property <string> s61: "универсальная программа для работы с текстурами";
+}
+
+
 
 export struct HeightCard {
     name: string,
@@ -199,7 +265,7 @@ component TabButton inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
-    title: "PBR Tools — работа с текстурами";
+    title: Tr.s1;
     icon: @image-url("../assets/icon.png");
     preferred-width: 1040px;
     preferred-height: 780px;
@@ -232,7 +298,7 @@ export component MainWindow inherits Window {
     property <length> nm-gap: 8px;
     in property <int> nm-cols: 4;
     in property <bool> nm-has-files: false;
-    in property <string> nm-header-info: "Карта высоты не выбрана";
+    in property <string> nm-header-info: Tr.s17;
     in property <image> nm-preview-thumb;
     in property <bool> nm-preview-has-thumb: false;
     in property <string> nm-preview-name: "";
@@ -272,11 +338,16 @@ export component MainWindow inherits Window {
     in property <int> viewer-mode: 0;
     in property <image> viewer-image;
     in property <bool> viewer-has-image: false;
-    in property <string> viewer-empty-text: "Загрузка…";
+    in property <string> viewer-empty-text: Tr.s7;
     in property <string> nm-output-path: "";
     in property <bool> nm-running: false;
     in property <bool> nm-can-run: false;
     in property <string> nm-status: "";
+
+    // ---- settings panel ----
+    in-out property <bool> settings-open: false;
+    in property <int> language-index: 0;
+    in property <string> settings-dir: "";
 
     // ---- user actions ----
     callback add-files();
@@ -320,6 +391,9 @@ export component MainWindow inherits Window {
     callback open-preview();
     callback set-viewer-mode(int);
     callback close-viewer();
+    callback open-settings();
+    callback close-settings();
+    callback set-language(int);
     callback generate-normal-map();
     pure callback drop-height(data-transfer) -> bool;
     pure callback accept-drop(data-transfer) -> bool;
@@ -363,15 +437,19 @@ export component MainWindow inherits Window {
                     color: #f2f4f8;
                 }
                 Text {
-                    text: "универсальная программа для работы с текстурами";
+                    text: Tr.s61;
                     font-size: 11px;
                     color: #8b93a1;
                 }
             }
             Rectangle { horizontal-stretch: 1; }
             if root.mode == 0 : ActionButton {
-                label: "Добавить файлы…";
+                label: Tr.s5;
                 clicked => { root.add-files(); }
+            }
+            ActionButton {
+                label: Tr.s22;
+                clicked => { root.open-settings(); }
             }
         }
 
@@ -379,12 +457,12 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             spacing: 6px;
             TabButton {
-                label: "Каналы";
+                label: Tr.s16;
                 active: root.mode == 0;
                 clicked => { root.mode = 0; }
             }
             TabButton {
-                label: "Карта нормалей";
+                label: Tr.s18;
                 active: root.mode == 1;
                 clicked => { root.mode = 1; }
             }
@@ -404,7 +482,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: "Пресет";
+                            text: Tr.s32;
                             font-size: 13px;
                             font-weight: 600;
                             color: #e6e8ec;
@@ -422,15 +500,15 @@ export component MainWindow inherits Window {
                             height: 30px;
                             width: 210px;
                             text <=> root.preset-name;
-                            placeholder-text: "Имя нового пресета";
+                            placeholder-text: Tr.s11;
                         }
                         ActionButton {
-                            label: "Сохранить как пресет";
+                            label: Tr.s48;
                             enabled: root.preset-name != "";
                             clicked => { root.save-preset(root.preset-name); }
                         }
                         ActionButton {
-                            label: "Удалить";
+                            label: Tr.s49;
                             enabled: !root.current-preset-builtin;
                             clicked => { root.delete-preset(); }
                         }
@@ -525,7 +603,7 @@ export component MainWindow inherits Window {
                                     horizontal-alignment: center;
                                 }
                                 Text {
-                                    text: "или перетащите файл";
+                                    text: Tr.s54;
                                     font-size: 10px;
                                     color: #5f6673;
                                     horizontal-alignment: center;
@@ -587,14 +665,14 @@ export component MainWindow inherits Window {
                         if card.kind == 3 && card.texture-role != "" : Text {
                             text: card.texture-role;
                             font-size: 10px;
-                            color: card.texture-role == "роль не распознана" ? #e07a6a : #8b93a1;
+                            color: card.texture-role == Tr.s58 ? #e07a6a : #8b93a1;
                             overflow: elide;
                         }
 
                         // Per-channel options
                         VerticalLayout {
                             spacing: 1px;
-                            Text { text: "Источник"; font-size: 10px; color: #7f8796; }
+                            Text { text: Tr.s15; font-size: 10px; color: #7f8796; }
                             ComboBox {
                                 height: 30px;
                                 min-width: 0px;
@@ -607,7 +685,7 @@ export component MainWindow inherits Window {
 
                         if card.kind == 3 : VerticalLayout {
                             spacing: 1px;
-                            Text { text: "Роль текстуры"; font-size: 10px; color: #7f8796; }
+                            Text { text: Tr.s38; font-size: 10px; color: #7f8796; }
                             ComboBox {
                                 height: 30px;
                                 min-width: 0px;
@@ -620,7 +698,7 @@ export component MainWindow inherits Window {
 
                         if card.kind == 3 : VerticalLayout {
                             spacing: 1px;
-                            Text { text: "Что взять из текстуры"; font-size: 10px; color: #7f8796; }
+                            Text { text: Tr.s52; font-size: 10px; color: #7f8796; }
                             ComboBox {
                                 height: 30px;
                                 min-width: 0px;
@@ -641,7 +719,7 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: "Инверсия";
+                                text: Tr.s13;
                                 font-size: 10px;
                                 color: #7f8796;
                                 horizontal-alignment: center;
@@ -666,7 +744,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: "Куда сохранять";
+                            text: Tr.s20;
                             font-size: 12px;
                             font-weight: 600;
                             color: #e6e8ec;
@@ -681,11 +759,11 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                         }
                         ActionButton {
-                            label: "Выбрать папку…";
+                            label: Tr.s2;
                             clicked => { root.choose-output-folder(); }
                         }
                         ActionButton {
-                            label: "Рядом с текстурой";
+                            label: Tr.s40;
                             enabled: root.custom-output;
                             clicked => { root.reset-output-folder(); }
                         }
@@ -700,7 +778,7 @@ export component MainWindow inherits Window {
                             Rectangle {
                                 height: 16px;
                                 out-link := Text {
-                                    text: root.output-path == "" ? "Результат: —" : "Результат: " + root.output-path;
+                                    text: root.output-path == "" ? Tr.s37 : Tr.s36 + root.output-path;
                                     font-size: 11px;
                                     color: root.output-path == "" ? #8b93a1 : (out-link-touch.has-hover ? #ffb873 : #f2a65a);
                                     overflow: elide;
@@ -723,22 +801,22 @@ export component MainWindow inherits Window {
                             }
                         }
                         ActionButton {
-                            label: "Открыть";
+                            label: Tr.s24;
                             enabled: root.output-path != "";
                             clicked => { root.open-file(root.output-path); }
                         }
                         ActionButton {
-                            label: "Открыть папку";
+                            label: Tr.s25;
                             enabled: root.output-path != "";
                             clicked => { root.open-folder(root.output-path); }
                         }
                         ActionButton {
-                            label: "Распаковать текстуру";
+                            label: Tr.s35;
                             enabled: root.can-unpack;
                             clicked => { root.unpack-texture(); }
                         }
                         ActionButton {
-                            label: "Скомбинировать";
+                            label: Tr.s46;
                             primary: true;
                             large: true;
                             enabled: root.can-combine;
@@ -795,7 +873,7 @@ export component MainWindow inherits Window {
                                     horizontal-alignment: center;
                                 }
                                 Text {
-                                    text: "или перетащите файлы";
+                                    text: Tr.s55;
                                     font-size: 10px;
                                     color: #5f6673;
                                     horizontal-alignment: center;
@@ -836,7 +914,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             Text {
-                                text: root.nm-running ? "Идёт генерация…" : "Карта нормалей из карты высоты";
+                                text: root.nm-running ? Tr.s9 : Tr.s19;
                                 font-size: 13px;
                                 font-weight: 600;
                                 color: #e6e8ec;
@@ -848,7 +926,7 @@ export component MainWindow inherits Window {
                                 overflow: elide;
                             }
                             Text {
-                                text: "8- и 16-битные PNG/TGA/TIFF (16 бит предпочтительнее — меньше ступенек на градиентах). Перетаскивание добавляет файлы в список, дубликаты игнорируются.";
+                                text: Tr.s0;
                                 font-size: 11px;
                                 color: #6f7785;
                                 wrap: word-wrap;
@@ -868,7 +946,7 @@ export component MainWindow inherits Window {
                                 alignment: start;
 
                                 Text {
-                                    text: "Пресеты нормалей";
+                                    text: Tr.s33;
                                     font-size: 12px;
                                     font-weight: 600;
                                     color: #e6e8ec;
@@ -888,10 +966,10 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                         min-width: 0px;
                                         text <=> root.nm-preset-name;
-                                        placeholder-text: "Имя пресета";
+                                        placeholder-text: Tr.s12;
                                     }
                                     ActionButton {
-                                        label: "Сохранить";
+                                        label: Tr.s47;
                                         enabled: root.nm-preset-name != "";
                                         clicked => { root.save-nm-preset(root.nm-preset-name); }
                                     }
@@ -899,19 +977,19 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 6px;
                                     ActionButton {
-                                        label: "Переименовать";
+                                        label: Tr.s29;
                                         enabled: !root.nm-preset-builtin && root.nm-preset-name != "";
                                         clicked => { root.rename-nm-preset(root.nm-preset-name); }
                                     }
                                     ActionButton {
-                                        label: "Удалить";
+                                        label: Tr.s49;
                                         enabled: !root.nm-preset-builtin;
                                         clicked => { root.delete-nm-preset(); }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
                                 }
                                 Text {
-                                    text: "Изменения параметров применяются сразу; чтобы сохранить их в пресете, задайте имя и нажмите «Сохранить» (встроенный пресет защищён).";
+                                    text: Tr.s10;
                                     font-size: 10px;
                                     color: #6f7785;
                                     wrap: word-wrap;
@@ -925,17 +1003,17 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         ActionButton {
-                            label: "Добавить файлы…";
+                            label: Tr.s5;
                             enabled: !root.nm-running;
                             clicked => { root.choose-height-maps(); }
                         }
                         ActionButton {
-                            label: "Очистить список";
+                            label: Tr.s26;
                             enabled: root.nm-has-files && !root.nm-running;
                             clicked => { root.clear-height-maps(); }
                         }
                         ActionButton {
-                            label: "Предпросмотр";
+                            label: Tr.s31;
                             enabled: root.nm-has-files && !root.nm-running;
                             clicked => { root.open-preview(); }
                         }
@@ -949,7 +1027,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             alignment: start;
-                            Text { text: "Метод"; font-size: 10px; color: #7f8796; }
+                            Text { text: Tr.s21; font-size: 10px; color: #7f8796; }
                             ComboBox {
                                 height: 30px;
                                 min-width: 0px;
@@ -964,7 +1042,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             alignment: start;
-                            Text { text: "Формат нормалей"; font-size: 10px; color: #7f8796; }
+                            Text { text: Tr.s51; font-size: 10px; color: #7f8796; }
                             ComboBox {
                                 height: 30px;
                                 min-width: 0px;
@@ -979,7 +1057,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             alignment: start;
-                            Text { text: "Размер свёртки"; font-size: 10px; color: #7f8796; }
+                            Text { text: Tr.s34; font-size: 10px; color: #7f8796; }
                             ComboBox {
                                 height: 30px;
                                 min-width: 0px;
@@ -994,7 +1072,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             alignment: start;
-                            Text { text: "Сглаживание"; font-size: 10px; color: #7f8796; }
+                            Text { text: Tr.s43; font-size: 10px; color: #7f8796; }
                             ComboBox {
                                 height: 30px;
                                 min-width: 0px;
@@ -1013,15 +1091,15 @@ export component MainWindow inherits Window {
                             toggled(checked) => { root.set-nm-deband(checked); }
                         }
                         Text {
-                            text: "Умное сглаживание (дезеринг)";
+                            text: Tr.s50;
                             font-size: 12px;
                             color: #d5dae3;
                             vertical-alignment: center;
                         }
                         Text {
                             text: root.nm-deband
-                                ? "сглаживает плавные участки, не переходя через резкие перепады"
-                                : "убирает ступеньки на плавных градиентах, сохраняя чёткие грани";
+                                ? Tr.s59
+                                : Tr.s60;
                             font-size: 11px;
                             color: #7f8796;
                             vertical-alignment: center;
@@ -1046,7 +1124,7 @@ export component MainWindow inherits Window {
                             padding-right: 8px;
                             spacing: 8px;
                             Text {
-                                text: "Сила сглаживания";
+                                text: Tr.s45;
                                 font-size: 11px;
                                 color: #7f8796;
                                 vertical-alignment: center;
@@ -1075,7 +1153,7 @@ export component MainWindow inherits Window {
                             }
                             Rectangle { width: 6px; }
                             Text {
-                                text: "Порог границ";
+                                text: Tr.s30;
                                 font-size: 11px;
                                 color: #7f8796;
                                 vertical-alignment: center;
@@ -1108,7 +1186,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 10px;
                         Text {
-                            text: "Сила";
+                            text: Tr.s44;
                             font-size: 12px;
                             color: #e6e8ec;
                             vertical-alignment: center;
@@ -1129,7 +1207,7 @@ export component MainWindow inherits Window {
                             width: 44px;
                         }
                         Text {
-                            text: "предел";
+                            text: Tr.s57;
                             font-size: 11px;
                             color: #7f8796;
                             vertical-alignment: center;
@@ -1154,7 +1232,7 @@ export component MainWindow inherits Window {
                             toggled(checked) => { root.set-nm-invert-height(checked); }
                         }
                         Text {
-                            text: "Инверсия высоты";
+                            text: Tr.s14;
                             font-size: 12px;
                             color: #d5dae3;
                             vertical-alignment: center;
@@ -1165,7 +1243,7 @@ export component MainWindow inherits Window {
                             toggled(checked) => { root.set-nm-height-in-alpha(checked); }
                         }
                         Text {
-                            text: "Высоту в альфа-канал";
+                            text: Tr.s3;
                             font-size: 12px;
                             color: #d5dae3;
                             vertical-alignment: center;
@@ -1176,7 +1254,7 @@ export component MainWindow inherits Window {
                             toggled(checked) => { root.set-nm-normalize(checked); }
                         }
                         Text {
-                            text: "Нормализация яркости";
+                            text: Tr.s23;
                             font-size: 12px;
                             color: #d5dae3;
                             vertical-alignment: center;
@@ -1195,7 +1273,7 @@ export component MainWindow inherits Window {
                     spacing: 0px;
 
                     if root.nm-count == 0 : Text {
-                        text: "Добавьте карты высоты кнопкой сверху, перетащите их в окно или на список — здесь появятся эскизы. Каждая карта превратится в <имя>_Normal.png.";
+                        text: Tr.s6;
                         font-size: 11px;
                         color: #6f7785;
                         wrap: word-wrap;
@@ -1295,7 +1373,7 @@ export component MainWindow inherits Window {
                                         border-radius: 4px;
                                         background: #f2a65a;
                                         Text {
-                                            text: "обработка";
+                                            text: Tr.s56;
                                             width: 100%;
                                             height: 100%;
                                             font-size: 9px;
@@ -1368,7 +1446,7 @@ export component MainWindow inherits Window {
                             Rectangle {
                                 height: 16px;
                                 nm-link := Text {
-                                    text: root.nm-output-path == "" ? "Результат: —" : "Результат: " + root.nm-output-path;
+                                    text: root.nm-output-path == "" ? Tr.s37 : Tr.s36 + root.nm-output-path;
                                     font-size: 11px;
                                     color: root.nm-output-path == "" ? #8b93a1 : (nm-link-touch.has-hover ? #ffb873 : #f2a65a);
                                     overflow: elide;
@@ -1391,17 +1469,17 @@ export component MainWindow inherits Window {
                             }
                         }
                         ActionButton {
-                            label: "Открыть";
+                            label: Tr.s24;
                             enabled: root.nm-output-path != "" && !root.nm-running;
                             clicked => { root.open-file(root.nm-output-path); }
                         }
                         ActionButton {
-                            label: "Открыть папку";
+                            label: Tr.s25;
                             enabled: root.nm-output-path != "" && !root.nm-running;
                             clicked => { root.open-folder(root.nm-output-path); }
                         }
                         ActionButton {
-                            label: root.nm-running ? "Генерация…" : (root.nm-count > 1 ? "Сгенерировать карты нормалей" : "Сгенерировать карту нормалей");
+                            label: root.nm-running ? Tr.s4 : (root.nm-count > 1 ? Tr.s42 : Tr.s41);
                             primary: true;
                             large: true;
                             enabled: root.nm-can-run && !root.nm-running;
@@ -1450,18 +1528,18 @@ export component MainWindow inherits Window {
                         clicked => { root.set-viewer-mode(i); }
                     }
                     ActionButton {
-                        label: "Открыть";
+                        label: Tr.s24;
                         enabled: root.viewer-path != "";
                         clicked => { root.open-file(root.viewer-path); }
                     }
                     ActionButton {
-                        label: "Открыть папку";
+                        label: Tr.s25;
                         enabled: root.viewer-path != "";
                         clicked => { root.open-folder(root.viewer-path); }
                     }
                     Rectangle { width: 4px; }
                     ActionButton {
-                        label: "Закрыть";
+                        label: Tr.s8;
                         clicked => { root.close-viewer(); }
                     }
                 }
@@ -1494,5 +1572,127 @@ export component MainWindow inherits Window {
             }
         }
     }
-}
 
+    // ---- Settings overlay ----
+    if root.settings-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #06080ae0;
+
+        Panel {
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            width: min(root.width - 80px, 560px);
+            height: 330px;
+            background: #1a1d24;
+            border-color: #3a4150;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: Tr.s22;
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: #e6e8ec;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    ActionButton {
+                        label: Tr.s8;
+                        clicked => { root.close-settings(); }
+                    }
+                }
+
+                // Interface language
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: Tr.s53;
+                        font-size: 12px;
+                        color: #d5dae3;
+                        vertical-alignment: center;
+                        width: 150px;
+                    }
+                    ActionButton {
+                        label: Tr.s39;
+                        primary: root.language-index == 0;
+                        clicked => { root.set-language(0); }
+                    }
+                    ActionButton {
+                        label: "English";
+                        primary: root.language-index == 1;
+                        clicked => { root.set-language(1); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                Rectangle { height: 1px; background: #262b34; }
+
+                // Default output folder
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: Tr.s27;
+                        font-size: 12px;
+                        color: #d5dae3;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.output-folder-text;
+                            font-size: 11px;
+                            color: #8b93a1;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        ActionButton {
+                            label: Tr.s2;
+                            clicked => { root.choose-output-folder(); }
+                        }
+                        ActionButton {
+                            label: Tr.s40;
+                            enabled: root.custom-output;
+                            clicked => { root.reset-output-folder(); }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: #262b34; }
+
+                // Settings folder
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: Tr.s28;
+                        font-size: 12px;
+                        color: #d5dae3;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.settings-dir;
+                            font-size: 11px;
+                            color: #8b93a1;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        ActionButton {
+                            label: Tr.s25;
+                            enabled: root.settings-dir != "";
+                            clicked => { root.open-folder(root.settings-dir); }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+    }
+}
