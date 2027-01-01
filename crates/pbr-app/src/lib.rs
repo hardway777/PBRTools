@@ -5,6 +5,12 @@
 //! 3. renders the returned data.
 //!
 //! Replacing the UI means writing another adapter crate and nothing else.
+//!
+//! Model: the output has four channel slots (R, G, B, A). Each slot may hold
+//! an assigned texture file; the active preset describes how every output
+//! channel is built (texture role / constant / empty, extraction, inversion).
+//! Presets stay generic (roles, not file names); files live in the slots for
+//! the current session.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,40 +20,61 @@ use pbr_core::{
     SemanticRole, combine_planes, load_rgba, save_rgba,
 };
 
+pub const CHANNEL_COUNT: usize = 4;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error(transparent)]
     Pack(#[from] PackError),
-    #[error("no textures selected")]
+    #[error("no textures assigned")]
     NoTextures,
     #[error("preset #{0} does not exist")]
     BadPreset(usize),
-    #[error("missing texture for role(s): {0}")]
-    MissingRoles(String),
+    #[error("missing texture for channel(s): {0}")]
+    MissingChannels(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid rules: {0}")]
     Rules(String),
+    #[error("invalid channel #{0}")]
+    BadChannel(usize),
 }
 
-/// A texture file with its (guessed or user-chosen) role.
+/// A texture assigned to one output channel.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LoadedTexture {
-    pub path: PathBuf,
+pub struct ChannelSlot {
+    pub path: Option<PathBuf>,
+    /// Role guessed from the file name (or [`SemanticRole::Unknown`]).
     pub role: SemanticRole,
-    /// Confidence of the automatic guess; `1.0` when set manually.
+    /// Confidence of the automatic guess.
     pub confidence: f64,
-    /// True when the role was chosen by the user rather than guessed.
-    pub manual: bool,
+    /// True when the file's role is the inverse of the channel's required
+    /// role (Glossiness ↔ Roughness) and must be flipped to match.
+    pub auto_invert: bool,
 }
 
-impl LoadedTexture {
-    pub fn file_name(&self) -> String {
+impl Default for ChannelSlot {
+    fn default() -> Self {
+        Self {
+            path: None,
+            role: SemanticRole::Unknown,
+            confidence: 0.0,
+            auto_invert: false,
+        }
+    }
+}
+
+impl ChannelSlot {
+    pub fn is_empty(&self) -> bool {
+        self.path.is_none()
+    }
+
+    pub fn file_name(&self) -> Option<String> {
         self.path
-            .file_name()
+            .as_ref()
+            .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string()
+            .map(|s| s.to_string())
     }
 }
 
@@ -57,29 +84,28 @@ pub enum ResolvedSource {
     Unbound,
     Constant(f32),
     Texture {
-        /// Index into [`AppState::textures`].
-        texture: usize,
-        /// Role of that texture (may differ from the preset role when e.g.
-        /// Glossiness is auto-inverted into Roughness).
+        /// Channel slot holding the file.
+        channel: usize,
+        /// Recognized role of that file.
         role: SemanticRole,
     },
 }
 
-/// One output channel after matching preset roles to actual files.
+/// One output channel after binding the preset to the assigned files.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedChannel {
     pub source: ResolvedSource,
     pub extract: Extraction,
-    /// Final inversion flag (user's `invert` XOR auto-inversion).
+    /// Final inversion flag (preset's `invert` XOR auto-inversion).
     pub invert: bool,
 }
 
-/// How a preset maps onto the currently loaded textures.
+/// How the active preset maps onto the currently assigned textures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackPlan {
     pub preset_index: usize,
     pub channels: [ResolvedChannel; 4],
-    /// Roles required by the preset but not found among loaded textures.
+    /// Roles required by the preset whose channel has no texture assigned.
     pub missing_roles: Vec<SemanticRole>,
     pub output_path: Option<PathBuf>,
 }
@@ -90,13 +116,52 @@ impl PackPlan {
     }
 }
 
+/// Result of dropping several files onto the window.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AutoAssignResult {
+    /// (channel index, file) pairs that were placed.
+    pub assigned: Vec<(usize, PathBuf)>,
+    /// Files that could not be matched to any channel of the active preset.
+    pub unplaced: Vec<PathBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct PersistedState {
+    #[serde(default)]
+    output_dir: Option<PathBuf>,
+}
+
+fn inverse_role(role: SemanticRole) -> Option<SemanticRole> {
+    match role {
+        SemanticRole::Roughness => Some(SemanticRole::Glossiness),
+        SemanticRole::Glossiness => Some(SemanticRole::Roughness),
+        _ => None,
+    }
+}
+
+fn file_stem(path: &Path) -> Option<String> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// UI-agnostic application state.
 pub struct AppState {
     pub rules: RuleSet,
     pub recognizer: Recognizer,
     pub presets: Vec<Preset>,
     pub active_preset: usize,
-    pub textures: Vec<LoadedTexture>,
+    /// Four channel slots: R, G, B, A.
+    pub slots: [ChannelSlot; CHANNEL_COUNT],
+    /// Custom output folder; `None` = folder of the first assigned texture.
+    pub output_dir: Option<PathBuf>,
 }
 
 impl AppState {
@@ -108,26 +173,47 @@ impl AppState {
             recognizer,
             presets: Preset::builtins(),
             active_preset: 0,
-            textures: Vec::new(),
+            slots: std::array::from_fn(|_| ChannelSlot::default()),
+            output_dir: None,
         }
     }
 
-    /// Replace recognition rules (from settings). Existing manual roles are kept,
-    /// automatic guesses are refreshed.
+    pub fn active_preset(&self) -> Option<&Preset> {
+        self.presets.get(self.active_preset)
+    }
+
+    /// Role a channel expects according to the active preset's text-to-file
+    /// auto-matching (only for channels whose source is a texture role).
+    pub fn expected_role(&self, channel: usize) -> Option<SemanticRole> {
+        match &self.active_preset()?.channels.get(channel).source {
+            ChannelSource::Role { role } => Some(*role),
+            _ => None,
+        }
+    }
+
+    fn fallback_role(channel: usize) -> SemanticRole {
+        if channel == 3 {
+            SemanticRole::Opacity
+        } else {
+            SemanticRole::Roughness
+        }
+    }
+
+    /// Replace recognition rules (from settings). Assigned files keep their
+    /// paths, their guessed roles are refreshed.
     pub fn set_rules(&mut self, rules: RuleSet) -> Result<(), AppError> {
         let recognizer = rules
             .compile()
             .map_err(|e| AppError::Rules(e.to_string()))?;
         self.rules = rules;
         self.recognizer = recognizer;
-        for i in 0..self.textures.len() {
-            if !self.textures[i].manual {
-                let name = self.textures[i].file_name();
-                let r = self.recognizer.classify(&name);
-                let tex = &mut self.textures[i];
-                tex.role = r.role;
-                tex.confidence = r.confidence;
+        for channel in 0..CHANNEL_COUNT {
+            if let Some(path) = self.slots[channel].path.clone() {
+                let result = self.recognizer.classify(&file_name_of(&path));
+                self.slots[channel].role = result.role;
+                self.slots[channel].confidence = result.confidence;
             }
+            self.recompute_auto_invert(channel);
         }
         Ok(())
     }
@@ -136,51 +222,158 @@ impl AppState {
         self.recognizer.classify(file_name)
     }
 
-    /// Add files, guessing each role from its name. Returns indices of new items.
-    pub fn add_files<I, P>(&mut self, paths: I) -> Vec<usize>
+    fn recompute_auto_invert(&mut self, channel: usize) {
+        let Some(expected) = self.expected_role(channel) else {
+            self.slots[channel].auto_invert = false;
+            return;
+        };
+        let detected = self.slots[channel].role;
+        self.slots[channel].auto_invert = inverse_role(expected).is_some_and(|inv| inv == detected);
+    }
+
+    /// Assign a file directly to a channel (dialog "+", cross-drop on a card).
+    /// Switches the channel source to a texture role if it was a constant or
+    /// empty. For presets where several channels want the same role (e.g.
+    /// Base Color across R, G and B), the same file fills the other empty
+    /// channels with that role as well.
+    pub fn assign_file(&mut self, channel: usize, path: impl Into<PathBuf>) -> Result<RecognitionResult, AppError> {
+        if channel >= CHANNEL_COUNT {
+            return Err(AppError::BadChannel(channel));
+        }
+        let path = path.into();
+        let result = self.recognizer.classify(&file_name_of(&path));
+        self.slots[channel] = ChannelSlot {
+            path: Some(path.clone()),
+            role: result.role,
+            confidence: result.confidence,
+            auto_invert: false,
+        };
+
+        // Make sure the channel actually reads a texture.
+        let active = self.active_preset;
+        let mut spread_role = None;
+        if let Some(preset) = self.presets.get_mut(active) {
+            let mapping = preset.channels.get_mut(channel);
+            let role = match mapping.source {
+                ChannelSource::Role { role } => role,
+                _ => {
+                    let role = if result.role != SemanticRole::Unknown {
+                        result.role
+                    } else {
+                        Self::fallback_role(channel)
+                    };
+                    mapping.source = ChannelSource::Role { role };
+                    role
+                }
+            };
+            spread_role = Some(role);
+        }
+
+        // Fill sibling channels that expect the same role and are still empty.
+        if let Some(role) = spread_role {
+            for other in 0..CHANNEL_COUNT {
+                if other == channel || !self.slots[other].is_empty() {
+                    continue;
+                }
+                let wants_same = matches!(
+                    self.presets
+                        .get(self.active_preset)
+                        .map(|p| &p.channels.get(other).source),
+                    Some(ChannelSource::Role { role: r }) if *r == role
+                );
+                if wants_same {
+                    self.slots[other] = ChannelSlot {
+                        path: Some(path.clone()),
+                        role: result.role,
+                        confidence: result.confidence,
+                        auto_invert: false,
+                    };
+                }
+            }
+        } else {
+            // Preset was somehow missing; keep a sane default.
+        }
+
+        for idx in 0..CHANNEL_COUNT {
+            self.recompute_auto_invert(idx);
+        }
+        Ok(result)
+    }
+
+    /// Remove the texture from a channel.
+    pub fn clear_channel(&mut self, channel: usize) {
+        if channel < CHANNEL_COUNT {
+            self.slots[channel] = ChannelSlot::default();
+        }
+    }
+
+    pub fn clear_all_channels(&mut self) {
+        for channel in 0..CHANNEL_COUNT {
+            self.slots[channel] = ChannelSlot::default();
+        }
+    }
+
+    /// Distribute a dropped batch of files across channels by recognized roles
+    /// (window-level drag & drop). Uses the active preset's expected roles;
+    /// also understands Glossiness ↔ Roughness. For duplicate required roles
+    /// (Base Color in R, G, B) the first slot gets the file and assign_file's
+    /// spreading fills the rest.
+    pub fn assign_files_auto<I, P>(&mut self, paths: I) -> AutoAssignResult
     where
         I: IntoIterator<Item = P>,
         P: Into<PathBuf>,
     {
-        let mut added = Vec::new();
+        let mut result = AutoAssignResult::default();
         for path in paths {
             let path = path.into();
-            if self.textures.iter().any(|t| t.path == path) {
-                continue;
+            let detected = self.recognizer.classify(&file_name_of(&path)).role;
+
+            // 1. Exact role match, preferring empty slots.
+            let mut target = (0..CHANNEL_COUNT)
+                .filter(|&c| self.slots[c].is_empty())
+                .find(|&c| self.expected_role(c) == Some(detected));
+            let exact = target.is_some();
+            if target.is_none() {
+                target = (0..CHANNEL_COUNT).find(|&c| self.expected_role(c) == Some(detected));
             }
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_string();
-            let result = self.recognizer.classify(&name);
-            added.push(self.textures.len());
-            self.textures.push(LoadedTexture {
-                path,
-                role: result.role,
-                confidence: result.confidence,
-                manual: false,
-            });
+            // 2. Inverse role match (Glossiness for Roughness and vice versa).
+            if target.is_none() {
+                if let Some(inv) = inverse_role(detected) {
+                    target = (0..CHANNEL_COUNT)
+                        .filter(|&c| self.slots[c].is_empty())
+                        .find(|&c| self.expected_role(c) == Some(inv));
+                    if target.is_none() {
+                        target = (0..CHANNEL_COUNT).find(|&c| self.expected_role(c) == Some(inv));
+                    }
+                }
+            }
+            // 3. Unknown role and exactly one empty texture channel: use it.
+            if target.is_none() && detected == SemanticRole::Unknown {
+                let empty: Vec<usize> = (0..CHANNEL_COUNT)
+                    .filter(|&c| self.slots[c].is_empty() && self.expected_role(c).is_some())
+                    .collect();
+                if empty.len() == 1 {
+                    target = Some(empty[0]);
+                }
+            }
+
+            let _ = exact;
+            match target {
+                Some(channel) => {
+                    let _ = self.assign_file(channel, path.clone());
+                    result.assigned.push((channel, path));
+                }
+                None => result.unplaced.push(path),
+            }
         }
-        added
+        result
     }
 
-    pub fn remove_texture(&mut self, index: usize) {
-        if index < self.textures.len() {
-            self.textures.remove(index);
-        }
-    }
-
-    pub fn clear_textures(&mut self) {
-        self.textures.clear();
-    }
-
-    /// Manually override a texture's role.
-    pub fn set_texture_role(&mut self, index: usize, role: SemanticRole) {
-        if let Some(tex) = self.textures.get_mut(index) {
-            tex.role = role;
-            tex.confidence = 1.0;
-            tex.manual = role != SemanticRole::Unknown;
+    /// Manually override the role of the texture assigned to a channel.
+    pub fn set_slot_role(&mut self, channel: usize, role: SemanticRole) {
+        if channel < CHANNEL_COUNT && role != SemanticRole::Unknown {
+            self.slots[channel].role = role;
+            self.recompute_auto_invert(channel);
         }
     }
 
@@ -189,80 +382,153 @@ impl AppState {
             return Err(AppError::BadPreset(index));
         }
         self.active_preset = index;
+        for channel in 0..CHANNEL_COUNT {
+            self.recompute_auto_invert(channel);
+        }
         Ok(())
     }
 
     pub fn add_preset(&mut self, preset: Preset) {
         self.presets.push(preset);
         self.active_preset = self.presets.len() - 1;
+        for channel in 0..CHANNEL_COUNT {
+            self.recompute_auto_invert(channel);
+        }
     }
 
-    pub fn remove_preset(&mut self, index: usize) -> Result<(), AppError> {
+    /// Delete a custom preset. Built-in presets are protected and left as is.
+    pub fn remove_preset(&mut self, index: usize) -> Result<bool, AppError> {
         if index >= self.presets.len() {
             return Err(AppError::BadPreset(index));
         }
         if self.presets[index].builtin {
-            // Built-ins stay; they can be edited into a copy instead.
-            return Ok(());
+            return Ok(false);
         }
         self.presets.remove(index);
         if self.active_preset >= self.presets.len() {
             self.active_preset = self.presets.len().saturating_sub(1);
+        } else if self.active_preset > index {
+            self.active_preset -= 1;
         }
+        for channel in 0..CHANNEL_COUNT {
+            self.recompute_auto_invert(channel);
+        }
+        Ok(true)
+    }
+
+    /// Change a channel's source kind by index: 0 = empty, 1 = constant 0.0,
+    /// 2 = constant 1.0, 3 = texture role (keeps the previous role if any).
+    pub fn set_channel_kind(&mut self, channel: usize, kind: usize) -> Result<(), AppError> {
+        if channel >= CHANNEL_COUNT {
+            return Err(AppError::BadChannel(channel));
+        }
+        let active = self.active_preset;
+        let detected = self.slots[channel].role;
+        let Some(preset) = self.presets.get_mut(active) else {
+            return Err(AppError::BadPreset(active));
+        };
+        let mapping = preset.channels.get_mut(channel);
+        match kind {
+            0 => mapping.source = ChannelSource::Unbound,
+            1 => mapping.source = ChannelSource::Constant { value: 0.0 },
+            2 => mapping.source = ChannelSource::Constant { value: 1.0 },
+            _ => {
+                if !matches!(mapping.source, ChannelSource::Role { .. }) {
+                    let role = if detected != SemanticRole::Unknown {
+                        detected
+                    } else {
+                        Self::fallback_role(channel)
+                    };
+                    mapping.source = ChannelSource::Role { role };
+                }
+            }
+        }
+        self.recompute_auto_invert(channel);
         Ok(())
     }
 
-    /// Find the best loaded texture for a required role.
-    /// Falls back to the inverse role (Glossiness ↔ Roughness) with auto-inversion.
-    fn find_texture(&self, role: SemanticRole) -> Option<(usize, bool)> {
-        if let Some((i, _)) = self
-            .textures
-            .iter()
-            .enumerate()
-            .find(|(_, t)| t.role == role && t.role != SemanticRole::Unknown)
-        {
-            return Some((i, false));
+    pub fn set_channel_role(&mut self, channel: usize, role: SemanticRole) -> Result<(), AppError> {
+        if channel >= CHANNEL_COUNT {
+            return Err(AppError::BadChannel(channel));
         }
-        let inverse = match role {
-            SemanticRole::Roughness => Some(SemanticRole::Glossiness),
-            SemanticRole::Glossiness => Some(SemanticRole::Roughness),
-            _ => None,
+        let active = self.active_preset;
+        let Some(preset) = self.presets.get_mut(active) else {
+            return Err(AppError::BadPreset(active));
         };
-        inverse.and_then(|inv| {
-            self.textures
-                .iter()
-                .enumerate()
-                .find(|(_, t)| t.role == inv)
-                .map(|(i, _)| (i, true))
-        })
+        preset.channels.get_mut(channel).source = ChannelSource::Role { role };
+        self.recompute_auto_invert(channel);
+        Ok(())
     }
 
-    /// Default output path: next to the first loaded texture, `<stem><suffix>.<ext>`.
-    pub fn default_output_path(&self, preset: &Preset) -> Option<PathBuf> {
-        let first = self.textures.first()?;
-        let dir = first.path.parent().unwrap_or_else(|| Path::new("."));
-        let stem = first.path.file_stem().and_then(|s| s.to_str())?;
-        Some(
-            dir.join(format!(
-                "{}{}.{}",
-                stem,
-                preset.output.suffix,
-                preset.output.format.extension()
-            )),
-        )
-    }
-
-    /// Resolve a preset against the loaded textures.
-    pub fn build_plan(&self) -> Result<PackPlan, AppError> {
-        if self.active_preset >= self.presets.len() {
-            return Err(AppError::BadPreset(self.active_preset));
+    pub fn set_channel_extract(&mut self, channel: usize, extract: Extraction) -> Result<(), AppError> {
+        if channel >= CHANNEL_COUNT {
+            return Err(AppError::BadChannel(channel));
         }
-        let preset = &self.presets[self.active_preset];
-        let mut channels: Vec<ResolvedChannel> = Vec::with_capacity(4);
+        let active = self.active_preset;
+        let Some(preset) = self.presets.get_mut(active) else {
+            return Err(AppError::BadPreset(active));
+        };
+        preset.channels.get_mut(channel).extract = extract;
+        Ok(())
+    }
+
+    pub fn set_channel_invert(&mut self, channel: usize, invert: bool) -> Result<(), AppError> {
+        if channel >= CHANNEL_COUNT {
+            return Err(AppError::BadChannel(channel));
+        }
+        let active = self.active_preset;
+        let Some(preset) = self.presets.get_mut(active) else {
+            return Err(AppError::BadPreset(active));
+        };
+        preset.channels.get_mut(channel).invert = invert;
+        Ok(())
+    }
+
+    /// Folder where the result is written; `None` = folder of the first
+    /// assigned texture.
+    pub fn set_output_dir(&mut self, dir: Option<PathBuf>) {
+        self.output_dir = dir;
+    }
+
+    /// Folder actually used for output right now.
+    pub fn output_folder(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.output_dir {
+            return Some(dir.clone());
+        }
+        self.slots
+            .iter()
+            .find_map(|s| s.path.as_ref())
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+    }
+
+    /// Default output path: `<folder>/<first texture stem><suffix>.<ext>`.
+    pub fn default_output_path(&self, preset: &Preset) -> Option<PathBuf> {
+        let stem = self
+            .slots
+            .iter()
+            .find_map(|s| s.path.as_ref())
+            .and_then(|p| file_stem(p))?;
+        let dir = self.output_folder()?;
+        Some(dir.join(format!(
+            "{}{}.{}",
+            stem,
+            preset.output.suffix,
+            preset.output.format.extension()
+        )))
+    }
+
+    /// Resolve the active preset against the assigned textures.
+    pub fn build_plan(&self) -> Result<PackPlan, AppError> {
+        let Some(preset) = self.active_preset() else {
+            return Err(AppError::BadPreset(self.active_preset));
+        };
+        let mut channels: Vec<ResolvedChannel> = Vec::with_capacity(CHANNEL_COUNT);
         let mut missing = Vec::new();
 
-        for idx in 0..4 {
+        for idx in 0..CHANNEL_COUNT {
             let mapping = preset.channels.get(idx);
+            let slot = &self.slots[idx];
             let resolved = match &mapping.source {
                 ChannelSource::Unbound => ResolvedChannel {
                     source: ResolvedSource::Unbound,
@@ -274,14 +540,14 @@ impl AppState {
                     extract: mapping.extract,
                     invert: mapping.invert,
                 },
-                ChannelSource::Role { role } => match self.find_texture(*role) {
-                    Some((texture, auto_invert)) => ResolvedChannel {
+                ChannelSource::Role { role } => match &slot.path {
+                    Some(_) => ResolvedChannel {
                         source: ResolvedSource::Texture {
-                            texture,
-                            role: self.textures[texture].role,
+                            channel: idx,
+                            role: slot.role,
                         },
                         extract: mapping.extract,
-                        invert: mapping.invert ^ auto_invert,
+                        invert: mapping.invert ^ slot.auto_invert,
                     },
                     None => {
                         if !missing.contains(role) {
@@ -310,7 +576,7 @@ impl AppState {
     /// Execute the active preset and write the result to `output_path`.
     /// Returns the path written.
     pub fn execute_to(&self, output_path: &Path) -> Result<PathBuf, AppError> {
-        if self.textures.is_empty() {
+        if self.slots.iter().all(|s| s.is_empty()) {
             return Err(AppError::NoTextures);
         }
         let plan = self.build_plan()?;
@@ -321,31 +587,35 @@ impl AppState {
                 .map(|r| r.name().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(AppError::MissingRoles(list));
+            return Err(AppError::MissingChannels(list));
         }
 
         let mut cache: HashMap<usize, image::RgbaImage> = HashMap::new();
         let mut size: Option<(u32, u32)> = None;
         for ch in &plan.channels {
-            if let ResolvedSource::Texture { texture, .. } = ch.source {
-                if !cache.contains_key(&texture) {
-                    let img = load_rgba(&self.textures[texture].path)?;
+            if let ResolvedSource::Texture { channel, .. } = ch.source {
+                if !cache.contains_key(&channel) {
+                    let path = self.slots[channel]
+                        .path
+                        .as_ref()
+                        .ok_or(AppError::NoTextures)?;
+                    let img = load_rgba(path)?;
                     size = Some(img.dimensions());
-                    cache.insert(texture, img);
+                    cache.insert(channel, img);
                 }
             }
         }
         let (w, h) = size.ok_or(AppError::NoTextures)?;
 
-        let mut planes: Vec<Plane> = Vec::with_capacity(4);
+        let mut planes: Vec<Plane> = Vec::with_capacity(CHANNEL_COUNT);
         for ch in &plan.channels {
             let plane = match &ch.source {
                 ResolvedSource::Unbound => Plane::constant(w, h, 0),
                 ResolvedSource::Constant(v) => {
                     Plane::constant(w, h, (v.clamp(0.0, 1.0) * 255.0).round() as u8)
                 }
-                ResolvedSource::Texture { texture, .. } => {
-                    let img = &cache[texture];
+                ResolvedSource::Texture { channel, .. } => {
+                    let img = &cache[channel];
                     if img.dimensions() != (w, h) {
                         return Err(PackError::SizeMismatch {
                             expected_width: w,
@@ -372,7 +642,7 @@ impl AppState {
         Ok(output_path.to_path_buf())
     }
 
-    /// Save custom presets and the rule set into a folder (JSON files).
+    /// Save custom presets, the rule set and app state into a folder (JSON).
     pub fn save_settings(&self, dir: &Path) -> Result<(), AppError> {
         std::fs::create_dir_all(dir)?;
         let custom: Vec<&Preset> = self.presets.iter().filter(|p| !p.builtin).collect();
@@ -385,10 +655,18 @@ impl AppState {
             serde_json::to_string_pretty(&self.rules)
                 .map_err(|e| AppError::Rules(e.to_string()))?,
         )?;
+        let state = PersistedState {
+            output_dir: self.output_dir.clone(),
+        };
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_string_pretty(&state).map_err(|e| AppError::Rules(e.to_string()))?,
+        )?;
         Ok(())
     }
 
-    /// Load custom presets and rules if the files exist; missing files are fine.
+    /// Load custom presets, rules and app state if the files exist; missing
+    /// files are fine.
     pub fn load_settings(&mut self, dir: &Path) -> Result<(), AppError> {
         let presets_path = dir.join("presets.json");
         if presets_path.exists() {
@@ -407,6 +685,14 @@ impl AppState {
             let rules: RuleSet = serde_json::from_str(&data)
                 .map_err(|e| AppError::Rules(format!("rules.json: {e}")))?;
             self.set_rules(rules)?;
+        }
+        let state_path = dir.join("state.json");
+        if state_path.exists() {
+            if let Ok(data) = std::fs::read_to_string(&state_path) {
+                if let Ok(state) = serde_json::from_str::<PersistedState>(&data) {
+                    self.output_dir = state.output_dir;
+                }
+            }
         }
         Ok(())
     }
@@ -439,31 +725,32 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn add_files_guesses_roles_and_skips_duplicates() {
-        let dir = temp_dir("guess");
-        let ao = dir.join("brick_AO.png");
-        let rough = dir.join("brick_Roughness.png");
-        let metal = dir.join("brick_Metallic.png");
-        write_png(&ao, [50, 50, 50, 255]);
-        write_png(&rough, [100, 100, 100, 255]);
-        write_png(&metal, [200, 200, 200, 255]);
-
-        let mut state = AppState::new();
-        let added = state.add_files([&ao, &rough, &metal, &ao]);
-        assert_eq!(added.len(), 3);
-        assert_eq!(state.textures.len(), 3);
-        assert_eq!(state.textures[0].role, SemanticRole::AmbientOcclusion);
-        assert_eq!(state.textures[1].role, SemanticRole::Roughness);
-        assert_eq!(state.textures[2].role, SemanticRole::Metallic);
-
-        let plan = state.build_plan().unwrap();
-        assert!(plan.is_ready(), "ORM preset should be fully satisfied");
-        assert_eq!(plan.output_path.unwrap().file_name().unwrap(), "brick_AO_ORM.png");
+    fn preset_index(state: &AppState, prefix: &str) -> usize {
+        state
+            .presets
+            .iter()
+            .position(|p| p.name.starts_with(prefix))
+            .unwrap()
     }
 
     #[test]
-    fn execute_orm_packs_expected_channels() {
+    fn assign_file_detects_role_and_switches_channel_to_texture() {
+        let dir = temp_dir("assign");
+        let ao = dir.join("brick_AO.png");
+        write_png(&ao, [50, 50, 50, 255]);
+
+        let mut state = AppState::new();
+        // Channel A is constant 1.0 in the ORM preset; assign a texture to it.
+        state.assign_file(3, &ao).unwrap();
+        let result = state.classify_name("brick_AO.png");
+        assert_eq!(result.role, SemanticRole::AmbientOcclusion);
+        assert_eq!(state.slots[3].role, SemanticRole::AmbientOcclusion);
+        assert_eq!(state.expected_role(3), Some(SemanticRole::AmbientOcclusion));
+        assert_eq!(state.expected_role(0), Some(SemanticRole::AmbientOcclusion));
+    }
+
+    #[test]
+    fn orm_preset_packs_channels_from_assigned_files() {
         let dir = temp_dir("orm");
         let ao = dir.join("tile_AO.png");
         let rough = dir.join("tile_Roughness.png");
@@ -473,11 +760,17 @@ mod tests {
         write_png(&metal, [240, 240, 240, 255]);
 
         let mut state = AppState::new();
-        state.add_files([&ao, &rough, &metal]);
         state.select_preset(0).unwrap(); // ORM
+        state.assign_file(0, &ao).unwrap();
+        state.assign_file(1, &rough).unwrap();
+        state.assign_file(2, &metal).unwrap();
+
+        let plan = state.build_plan().unwrap();
+        assert!(plan.is_ready(), "ORM preset should be fully satisfied");
+        assert_eq!(plan.output_path.unwrap().file_name().unwrap(), "tile_AO_ORM.png");
+
         let out = dir.join("tile_ORM.png");
         state.execute_to(&out).unwrap();
-
         let img = image::open(&out).unwrap().to_rgba8();
         assert_eq!(img.dimensions(), (4, 4));
         assert_eq!(img.get_pixel(0, 0).0, [10, 120, 240, 255]);
@@ -486,22 +779,22 @@ mod tests {
     #[test]
     fn ormc_puts_specular_into_alpha() {
         let dir = temp_dir("ormc");
-        let ao = dir.join("m_AO.png");
-        let rough = dir.join("m_Roughness.png");
-        let metal = dir.join("m_Metallic.png");
-        let spec = dir.join("m_Specular.png");
-        write_png(&ao, [1, 1, 1, 255]);
-        write_png(&rough, [2, 2, 2, 255]);
-        write_png(&metal, [3, 3, 3, 255]);
-        write_png(&spec, [4, 4, 4, 255]);
-
+        let files = [
+            ("m_AO.png", [1, 1, 1, 255]),
+            ("m_Roughness.png", [2, 2, 2, 255]),
+            ("m_Metallic.png", [3, 3, 3, 255]),
+            ("m_Specular.png", [4, 4, 4, 255]),
+        ];
         let mut state = AppState::new();
-        state.add_files([&ao, &rough, &metal, &spec]);
-        let idx = state.presets.iter().position(|p| p.name.starts_with("ORM +")).unwrap();
+        let idx = preset_index(&state, "ORM +");
         state.select_preset(idx).unwrap();
+        for (channel, (name, color)) in files.iter().enumerate() {
+            let p = dir.join(name);
+            write_png(&p, *color);
+            state.assign_file(channel, &p).unwrap();
+        }
         let out = dir.join("m_ORMC.png");
         state.execute_to(&out).unwrap();
-
         let img = image::open(&out).unwrap().to_rgba8();
         assert_eq!(img.get_pixel(0, 0).0, [1, 2, 3, 4]);
     }
@@ -511,18 +804,20 @@ mod tests {
         let dir = temp_dir("diffuse");
         let base = dir.join("leaf_BaseColor.png");
         let mask = dir.join("leaf_Opacity.png");
-        let base_img = RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255]));
-        base_img.save(&base).unwrap();
+        RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255]))
+            .save(&base)
+            .unwrap();
         write_png(&mask, [77, 77, 77, 255]);
 
         let mut state = AppState::new();
-        state.add_files([&base, &mask]);
-        let idx = state
-            .presets
-            .iter()
-            .position(|p| p.name.starts_with("Base Color"))
-            .unwrap();
+        let idx = preset_index(&state, "Base Color");
         state.select_preset(idx).unwrap();
+        state.assign_file(0, &base).unwrap();
+        // Base Color fills R, G and B automatically.
+        assert!(state.slots[1].path.is_some());
+        assert!(state.slots[2].path.is_some());
+        state.assign_file(3, &mask).unwrap();
+
         let out = dir.join("leaf_out.png");
         state.execute_to(&out).unwrap();
         let img = image::open(&out).unwrap().to_rgba8();
@@ -540,7 +835,11 @@ mod tests {
         write_png(&metal, [30, 30, 30, 255]);
 
         let mut state = AppState::new();
-        state.add_files([&ao, &gloss, &metal]);
+        state.select_preset(0).unwrap();
+        state.assign_file(0, &ao).unwrap();
+        state.assign_file(1, &gloss).unwrap();
+        state.assign_file(2, &metal).unwrap();
+
         let plan = state.build_plan().unwrap();
         assert!(plan.is_ready(), "glossiness should satisfy roughness");
         assert!(plan.channels[1].invert, "glossiness must be inverted");
@@ -551,7 +850,31 @@ mod tests {
     }
 
     #[test]
-    fn manual_role_override_fixes_recognition() {
+    fn auto_assign_distributes_by_roles() {
+        let dir = temp_dir("auto");
+        let ao = dir.join("brick_AO.png");
+        let rough = dir.join("brick_Roughness.png");
+        let metal = dir.join("brick_Metallic.png");
+        let extra = dir.join("brick_Specular.png");
+        write_png(&ao, [1, 1, 1, 255]);
+        write_png(&rough, [2, 2, 2, 255]);
+        write_png(&metal, [3, 3, 3, 255]);
+        write_png(&extra, [4, 4, 4, 255]);
+
+        let mut state = AppState::new();
+        state.select_preset(0).unwrap(); // ORM: no specular channel
+        let res = state.assign_files_auto([&metal, &ao, &extra, &rough]);
+        assert_eq!(res.assigned.len(), 3);
+        assert_eq!(res.unplaced, vec![extra]);
+        assert!(state.slots[0].path.is_some());
+        assert_eq!(state.slots[0].role, SemanticRole::AmbientOcclusion);
+        assert_eq!(state.slots[1].role, SemanticRole::Roughness);
+        assert_eq!(state.slots[2].role, SemanticRole::Metallic);
+        assert!(state.build_plan().unwrap().is_ready());
+    }
+
+    #[test]
+    fn unknown_file_can_be_assigned_directly() {
         let dir = temp_dir("manual");
         let weird = dir.join("qwerty.png");
         let rough = dir.join("p_Roughness.png");
@@ -561,11 +884,54 @@ mod tests {
         write_png(&metal, [7, 7, 7, 255]);
 
         let mut state = AppState::new();
-        state.add_files([&weird, &rough, &metal]);
-        assert_eq!(state.textures[0].role, SemanticRole::Unknown);
-        assert!(!state.build_plan().unwrap().is_ready());
-        state.set_texture_role(0, SemanticRole::AmbientOcclusion);
+        state.select_preset(0).unwrap();
+        state.assign_file(0, &weird).unwrap();
+        assert_eq!(state.slots[0].role, SemanticRole::Unknown);
+        // Direct assignment is enough: no role recognition required.
+        assert_eq!(state.expected_role(0), Some(SemanticRole::AmbientOcclusion));
+        state.assign_file(1, &rough).unwrap();
+        state.assign_file(2, &metal).unwrap();
         assert!(state.build_plan().unwrap().is_ready());
+        let out = dir.join("out.png");
+        state.execute_to(&out).unwrap();
+        let img = image::open(&out).unwrap().to_rgba8();
+        assert_eq!(img.get_pixel(0, 0).0, [5, 6, 7, 255]);
+    }
+
+    #[test]
+    fn output_folder_can_be_custom_or_follow_first_texture() {
+        let dir = temp_dir("outdir");
+        let ao = dir.join("tile_AO.png");
+        let out_dir = dir.join("export");
+        write_png(&ao, [1, 1, 1, 255]);
+
+        let mut state = AppState::new();
+        state.assign_file(0, &ao).unwrap();
+        let preset = state.active_preset().unwrap().clone();
+        assert_eq!(state.default_output_path(&preset).unwrap().parent().unwrap(), dir.as_path());
+
+        state.set_output_dir(Some(out_dir.clone()));
+        assert_eq!(state.default_output_path(&preset).unwrap().parent().unwrap(), out_dir.as_path());
+
+        state.set_output_dir(None);
+        assert_eq!(state.default_output_path(&preset).unwrap().parent().unwrap(), dir.as_path());
+    }
+
+    #[test]
+    fn custom_preset_can_be_removed_builtin_cannot() {
+        let mut state = AppState::new();
+        let builtins = state.presets.len();
+        assert!(!state.remove_preset(0).unwrap());
+        assert_eq!(state.presets.len(), builtins);
+
+        let mut custom = Preset::orm();
+        custom.builtin = false;
+        custom.name = "My ORM".to_string();
+        state.add_preset(custom);
+        assert_eq!(state.presets.len(), builtins + 1);
+        let idx = state.presets.len() - 1;
+        assert!(state.remove_preset(idx).unwrap());
+        assert_eq!(state.presets.len(), builtins);
     }
 
     #[test]
@@ -576,11 +942,13 @@ mod tests {
         custom.builtin = false;
         custom.name = "My ORM".to_string();
         state.add_preset(custom);
+        state.set_output_dir(Some(dir.join("out")));
         state.save_settings(&dir).unwrap();
 
         let mut other = AppState::new();
         other.load_settings(&dir).unwrap();
         assert!(other.presets.iter().any(|p| p.name == "My ORM"));
         assert!(!other.presets.iter().find(|p| p.name == "My ORM").unwrap().builtin);
+        assert_eq!(other.output_dir, Some(dir.join("out")));
     }
 }

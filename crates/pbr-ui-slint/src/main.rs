@@ -5,14 +5,15 @@
 slint::include_modules!();
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use pbr_app::{AppState, ResolvedChannel, ResolvedSource};
-use pbr_core::{ChannelMapping, ChannelSource, Extraction, SemanticRole};
-use slint::{ModelRc, SharedString};
+use pbr_app::AppState;
+use pbr_core::{ChannelSource, Extraction, SemanticRole};
+use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString};
 
-const ROLE_LABELS: [&str; 11] = [
+const ROLE_LABELS: [&str; 10] = [
     "Базовый цвет",
     "Затенение (AO)",
     "Шероховатость",
@@ -23,7 +24,6 @@ const ROLE_LABELS: [&str; 11] = [
     "Нормали",
     "Прозрачность",
     "Эмиссия",
-    "Не распознано",
 ];
 
 const EXTRACTS: [Extraction; 5] = [
@@ -35,25 +35,27 @@ const EXTRACTS: [Extraction; 5] = [
 ];
 const EXTRACT_LABELS: [&str; 5] = ["Красный", "Зелёный", "Синий", "Альфа", "Яркость"];
 
-const KIND_LABELS: [&str; 4] = ["Пусто", "Константа 0.0", "Константа 1.0", "Роль текстуры"];
+const KIND_LABELS: [&str; 4] = ["Пусто", "Константа 0.0", "Константа 1.0", "Текстура"];
+
+const CHANNEL_LETTERS: [&str; 4] = ["R", "G", "B", "A"];
+const CHANNEL_COLORS: [(u8, u8, u8); 4] = [
+    (0xF2, 0xA6, 0x5A), // R — amber
+    (0x6F, 0xCF, 0x97), // G — green
+    (0x6A, 0xA7, 0xFF), // B — blue
+    (0xC3, 0xCA, 0xD6), // A — light grey
+];
+
+const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "tga", "tif", "tiff", "bmp", "webp"];
 
 fn role_label(role: SemanticRole) -> &'static str {
-    match role {
-        SemanticRole::BaseColor => ROLE_LABELS[0],
-        SemanticRole::AmbientOcclusion => ROLE_LABELS[1],
-        SemanticRole::Roughness => ROLE_LABELS[2],
-        SemanticRole::Metallic => ROLE_LABELS[3],
-        SemanticRole::Specular => ROLE_LABELS[4],
-        SemanticRole::Glossiness => ROLE_LABELS[5],
-        SemanticRole::Height => ROLE_LABELS[6],
-        SemanticRole::Normal => ROLE_LABELS[7],
-        SemanticRole::Opacity => ROLE_LABELS[8],
-        SemanticRole::Emissive => ROLE_LABELS[9],
-        SemanticRole::Unknown => ROLE_LABELS[10],
-    }
+    SemanticRole::ALL
+        .iter()
+        .position(|r| *r == role)
+        .map(|i| ROLE_LABELS[i])
+        .unwrap_or("Не распознано")
 }
 
-fn role_from_combo(index: i32) -> SemanticRole {
+fn role_from_index(index: i32) -> SemanticRole {
     SemanticRole::ALL
         .get(index.max(0) as usize)
         .copied()
@@ -68,12 +70,19 @@ fn role_to_combo(role: SemanticRole) -> i32 {
         .unwrap_or(0)
 }
 
-fn extract_label(e: Extraction) -> &'static str {
-    EXTRACT_LABELS[EXTRACTS.iter().position(|x| *x == e).unwrap_or(4)]
+fn extraction_from_index(index: i32) -> Extraction {
+    EXTRACTS
+        .get(index.max(0) as usize)
+        .copied()
+        .unwrap_or(Extraction::Luminance)
 }
 
 fn extract_index(e: Extraction) -> i32 {
     EXTRACTS.iter().position(|x| *x == e).unwrap_or(4) as i32
+}
+
+fn combo_index(labels: &[&str], value: &str) -> Option<i32> {
+    labels.iter().position(|l| *l == value).map(|i| i as i32)
 }
 
 fn settings_dir() -> PathBuf {
@@ -83,59 +92,54 @@ fn settings_dir() -> PathBuf {
     }
 }
 
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.as_str()))
+}
+
+fn paths_from_transfer(data: &slint::DataTransfer) -> Vec<PathBuf> {
+    match data.file_paths() {
+        Ok(iter) => iter
+            .filter(|p| is_image_path(p))
+            .map(|p| p.to_path_buf())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Build a 256px thumbnail from an image file (cached by path).
+fn thumbnail(cache: &mut HashMap<PathBuf, Image>, path: &Path) -> Image {
+    if let Some(img) = cache.get(path) {
+        return img.clone();
+    }
+    let bytes = match pbr_core::load_rgba(path) {
+        Ok(img) => {
+            let thumb = image::DynamicImage::ImageRgba8(img)
+                .thumbnail(256, 256)
+                .to_rgba8();
+            let (w, h) = thumb.dimensions();
+            let buffer =
+                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(thumb.as_raw(), w, h);
+            Image::from_rgba8(buffer)
+        }
+        Err(_) => Image::default(),
+    };
+    cache.insert(path.to_path_buf(), bytes.clone());
+    bytes
+}
+
 #[derive(Default)]
 struct ViewState {
-    selected_texture: i32,
-    edit_channel: usize,
     status: String,
-}
-
-fn describe_channel(
-    ch: &ResolvedChannel,
-    state: &AppState,
-) -> (String, String) {
-    match &ch.source {
-        ResolvedSource::Unbound => (
-            "не задан".to_string(),
-            "канал заполняется нулями".to_string(),
-        ),
-        ResolvedSource::Constant(v) => (
-            format!("константа {:.1}", v),
-            "постоянное значение".to_string(),
-        ),
-        ResolvedSource::Texture { texture, role } => {
-            let file = state
-                .textures
-                .get(*texture)
-                .map(|t| t.file_name())
-                .unwrap_or_default();
-            let mut detail = format!("{} · {}", file, extract_label(ch.extract));
-            if ch.invert {
-                detail.push_str(" · инверсия");
-            }
-            (role_label(*role).to_string(), detail)
-        }
-    }
-}
-
-fn kind_index(mapping: &ChannelMapping) -> i32 {
-    match &mapping.source {
-        ChannelSource::Unbound => 0,
-        ChannelSource::Constant { value } => {
-            if *value >= 0.5 {
-                2
-            } else {
-                1
-            }
-        }
-        ChannelSource::Role { .. } => 3,
-    }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     let state = Rc::new(RefCell::new(AppState::new()));
     let view = Rc::new(RefCell::new(ViewState::default()));
+    let thumbs: Rc<RefCell<HashMap<PathBuf, Image>>> = Rc::new(RefCell::new(HashMap::new()));
     let settings = settings_dir();
     let _ = state.borrow_mut().load_settings(&settings);
 
@@ -143,6 +147,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         let view = view.clone();
+        let thumbs = thumbs.clone();
         move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
@@ -150,40 +155,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let state = state.borrow();
             let view = view.borrow();
 
-            // Textures
-            let textures: Vec<TextureRow> = state
-                .textures
-                .iter()
-                .map(|t| {
-                    let confidence = if t.role == SemanticRole::Unknown {
-                        "роль не распознана — выберите вручную".to_string()
-                    } else if t.manual {
-                        "роль задана вручную".to_string()
-                    } else {
-                        format!("уверенность {:.0}%", t.confidence * 100.0)
-                    };
-                    TextureRow {
-                        name: t.file_name().into(),
-                        role_text: role_label(t.role).into(),
-                        confidence_text: confidence.into(),
-                    }
-                })
-                .collect();
-            ui.set_textures(ModelRc::from(textures.as_slice()));
-
-            // Presets
-            let presets: Vec<SharedString> = state
-                .presets
-                .iter()
-                .map(|p| SharedString::from(p.name.as_str()))
-                .collect();
-            ui.set_presets(ModelRc::from(presets.as_slice()));
-            ui.set_current_preset(state.active_preset as i32);
-            if let Some(preset) = state.presets.get(state.active_preset) {
-                ui.set_preset_description(preset.description.as_str().into());
-            }
-
-            // Static combo models
+            // ---- static combo models ----
             ui.set_roles(ModelRc::from(
                 ROLE_LABELS
                     .iter()
@@ -206,152 +178,286 @@ fn main() -> Result<(), slint::PlatformError> {
                     .as_slice(),
             ));
 
-            // Selected texture
-            let selected_ok = view.selected_texture >= 0
-                && (view.selected_texture as usize) < state.textures.len();
-            let selected_texture = if selected_ok {
-                view.selected_texture
-            } else {
-                -1
-            };
-            ui.set_selected_texture(selected_texture);
-            ui.set_has_selection(selected_ok);
-            if selected_ok {
-                let tex = &state.textures[selected_texture as usize];
-                ui.set_selected_role_text(role_label(tex.role).into());
-                let combo = if tex.role == SemanticRole::Unknown {
-                    ROLE_LABELS.len() as i32 - 1
-                } else {
-                    role_to_combo(tex.role)
-                };
-                ui.set_selected_role_index(combo);
+            // ---- presets ----
+            let presets: Vec<SharedString> = state
+                .presets
+                .iter()
+                .map(|p| SharedString::from(p.name.as_str()))
+                .collect();
+            ui.set_presets(ModelRc::from(presets.as_slice()));
+            ui.set_current_preset(state.active_preset as i32);
+            if let Some(preset) = state.active_preset() {
+                ui.set_preset_description(preset.description.as_str().into());
+                ui.set_current_preset_builtin(preset.builtin);
             }
 
-            // Channels from the current plan
+            // ---- channel cards ----
             let plan = state.build_plan().ok();
-            let edit_channel = view.edit_channel.min(3);
-            const CHANNEL_LETTERS: [&str; 4] = ["R", "G", "B", "A"];
-            let channels: Vec<ChannelRow> = (0..4)
-                .map(|idx| {
-                    let (title, detail) = match &plan {
-                        Some(p) => describe_channel(&p.channels[idx], &state),
-                        None => ("—".to_string(), String::new()),
+            let mut cache = thumbs.borrow_mut();
+            let cards: Vec<ChannelCard> = (0..4)
+                .map(|i| {
+                    let slot = &state.slots[i];
+                    let mapping = state
+                        .presets
+                        .get(state.active_preset)
+                        .map(|p| p.channels.get(i))
+                        .cloned()
+                        .unwrap_or_default();
+                    let kind = match &mapping.source {
+                        ChannelSource::Unbound => 0,
+                        ChannelSource::Constant { value } => {
+                            if *value >= 0.5 {
+                                2
+                            } else {
+                                1
+                            }
+                        }
+                        ChannelSource::Role { .. } => 3,
                     };
-                    ChannelRow {
-                        letter: CHANNEL_LETTERS[idx].into(),
-                        title: title.into(),
-                        detail: detail.into(),
+                    let expected_role = match &mapping.source {
+                        ChannelSource::Role { role } => *role,
+                        _ => {
+                            if slot.role != SemanticRole::Unknown {
+                                slot.role
+                            } else {
+                                SemanticRole::Roughness
+                            }
+                        }
+                    };
+                    let has_texture = slot.path.is_some();
+                    let thumb = slot
+                        .path
+                        .as_deref()
+                        .map(|p| thumbnail(&mut cache, p))
+                        .unwrap_or_default();
+                    let texture_name = slot
+                        .file_name()
+                        .unwrap_or_else(|| "Текстура не выбрана".to_string());
+                    let texture_role = match (&slot.path, slot.role) {
+                        (None, _) => String::new(),
+                        (Some(_), SemanticRole::Unknown) => "роль не распознана".to_string(),
+                        (Some(_), role) => {
+                            let mut text = format!(
+                                "распознано: {} · {:.0}%",
+                                role_label(role),
+                                slot.confidence * 100.0
+                            );
+                            if slot.auto_invert {
+                                text.push_str(" · авто-инверсия");
+                            }
+                            text
+                        }
+                    };
+                    let role_title = match &mapping.source {
+                        ChannelSource::Role { role } => role_label(*role).to_string(),
+                        ChannelSource::Constant { value } => format!("Константа {:.1}", value),
+                        ChannelSource::Unbound => "Канал не задан".to_string(),
+                    };
+                    let placeholder = match kind {
+                        0 => "—",
+                        1 => "0.0",
+                        2 => "1.0",
+                        _ => "",
+                    };
+                    let (r, g, b) = CHANNEL_COLORS[i];
+                    ChannelCard {
+                        letter: CHANNEL_LETTERS[i].into(),
+                        accent: Color::from_rgb_u8(r, g, b),
+                        role_title: role_title.into(),
+                        kind,
+                        has_texture,
+                        thumb,
+                        texture_name: texture_name.into(),
+                        texture_role: texture_role.into(),
+                        role_index: role_to_combo(expected_role),
+                        extract_index: extract_index(mapping.extract),
+                        invert: mapping.invert ^ slot.auto_invert,
+                        placeholder: placeholder.into(),
+                        missing: kind == 3 && !has_texture,
                     }
                 })
                 .collect();
-            ui.set_channels(ModelRc::from(channels.as_slice()));
-            ui.set_edit_channel(edit_channel as i32);
+            ui.set_cards(ModelRc::from(cards.as_slice()));
 
-            // Preset editor for the selected channel
-            if let Some(preset) = state.presets.get(state.active_preset) {
-                let mapping = preset.channels.get(edit_channel);
-                ui.set_edit_kind(kind_index(mapping));
-                let role = match &mapping.source {
-                    ChannelSource::Role { role } => *role,
-                    _ => SemanticRole::Roughness,
-                };
-                ui.set_edit_role(role_to_combo(role));
-                ui.set_edit_extract(extract_index(mapping.extract));
-                ui.set_edit_invert(mapping.invert);
-            }
-
-            // Output
-            ui.set_output_path(
-                plan.as_ref()
-                    .and_then(|p| p.output_path.as_ref())
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default()
-                    .into(),
-            );
-            let ready = plan
+            // ---- output ----
+            let output_path = plan
                 .as_ref()
-                .map(|p| p.is_ready())
-                .unwrap_or(false);
-            ui.set_can_combine(ready && !state.textures.is_empty());
+                .and_then(|p| p.output_path.as_ref())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            ui.set_output_path(output_path.into());
+            let custom = state.output_dir.is_some();
+            ui.set_custom_output(custom);
+            let folder_text = match (&state.output_dir, state.output_folder()) {
+                (Some(dir), _) => dir.display().to_string(),
+                (None, Some(folder)) => {
+                    format!("Рядом с первой текстурой ({})", folder.display())
+                }
+                (None, None) => "Рядом с первой текстурой".to_string(),
+            };
+            ui.set_output_folder_text(folder_text.into());
+
+            let any_texture = state.slots.iter().any(|s| !s.is_empty());
+            let ready = plan.as_ref().map(|p| p.is_ready()).unwrap_or(false);
+            ui.set_can_combine(ready && any_texture);
             ui.set_status(view.status.as_str().into());
         }
     });
 
+    let save_settings_quiet = {
+        let state = state.clone();
+        let settings = settings.clone();
+        move || {
+            let _ = state.borrow().save_settings(&settings);
+        }
+    };
+
     // ---- callbacks ----
 
-    ui.on_add_files({
+    ui.on_open_texture({
         let view = view.clone();
         let state = state.clone();
         let refresh = refresh.clone();
-        move || {
-            if let Some(paths) = rfd::FileDialog::new()
-                .add_filter(
-                    "Текстуры",
-                    &["png", "jpg", "jpeg", "tga", "tif", "tiff", "bmp"],
-                )
-                .pick_files()
+        move |channel| {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Текстуры", &IMAGE_EXTENSIONS)
+                .pick_file()
             {
-                let added = state.borrow_mut().add_files(paths);
-                {
-                    let mut v = view.borrow_mut();
-                    v.selected_texture = added.first().map(|i| *i as i32).unwrap_or(-1);
-                    v.status = format!("Добавлено файлов: {}", added.len());
+                let result = state
+                    .borrow_mut()
+                    .assign_file(channel.max(0) as usize, path);
+                if let Err(e) = result {
+                    view.borrow_mut().status = format!("Ошибка: {e}");
+                } else {
+                    view.borrow_mut().status.clear();
                 }
                 refresh();
             }
         }
     });
 
-    ui.on_clear_textures({
-        let view = view.clone();
+    ui.on_clear_texture({
         let state = state.clone();
         let refresh = refresh.clone();
-        move || {
-            state.borrow_mut().clear_textures();
-            view.borrow_mut().selected_texture = -1;
-            view.borrow_mut().status = "Список текстур очищен".to_string();
+        move |channel| {
+            state
+                .borrow_mut()
+                .clear_channel(channel.max(0) as usize);
             refresh();
         }
     });
 
-    ui.on_remove_selected({
+    ui.on_accept_drop(|data: slint::DataTransfer| -> bool { data.has_file_paths() });
+
+    ui.on_drop_on_channel({
         let view = view.clone();
         let state = state.clone();
         let refresh = refresh.clone();
-        move || {
-            let idx = view.borrow().selected_texture;
-            if idx >= 0 {
-                state.borrow_mut().remove_texture(idx as usize);
-                view.borrow_mut().selected_texture = -1;
+        move |channel, data: slint::DataTransfer| -> bool {
+            let paths = paths_from_transfer(&data);
+            let channel = channel.max(0) as usize;
+            let mut status = String::new();
+            {
+                let mut st = state.borrow_mut();
+                if paths.len() == 1 {
+                    match st.assign_file(channel, &paths[0]) {
+                        Ok(result) => {
+                            if result.role == SemanticRole::Unknown {
+                                status = "Файл назначен, роль не распознана — используется как есть"
+                                    .to_string();
+                            }
+                        }
+                        Err(e) => status = format!("Ошибка: {e}"),
+                    }
+                } else if !paths.is_empty() {
+                    let res = st.assign_files_auto(paths);
+                    status = format!("Размещено файлов: {}", res.assigned.len());
+                    if !res.unplaced.is_empty() {
+                        status.push_str(&format!(", не размещено: {}", res.unplaced.len()));
+                    }
+                }
+            }
+            view.borrow_mut().status = status;
+            refresh();
+            true
+        }
+    });
+
+    ui.on_drop_on_window({
+        let view = view.clone();
+        let state = state.clone();
+        let refresh = refresh.clone();
+        move |data: slint::DataTransfer| -> bool {
+            let paths = paths_from_transfer(&data);
+            if paths.is_empty() {
+                view.borrow_mut().status =
+                    "Подходящих изображений в перетаскивании нет".to_string();
+            } else {
+                let res = state.borrow_mut().assign_files_auto(paths);
+                let mut status = format!("Размещено файлов: {}", res.assigned.len());
+                if !res.unplaced.is_empty() {
+                    status.push_str(&format!(
+                        ", не размещено: {} (нет подходящего канала в пресете)",
+                        res.unplaced.len()
+                    ));
+                }
+                view.borrow_mut().status = status;
+            }
+            refresh();
+            true
+        }
+    });
+
+    ui.on_set_kind({
+        let state = state.clone();
+        let refresh = refresh.clone();
+        move |channel, value: SharedString| {
+            if let Some(kind) = combo_index(&KIND_LABELS, value.as_str()) {
+                let _ = state
+                    .borrow_mut()
+                    .set_channel_kind(channel.max(0) as usize, kind as usize);
             }
             refresh();
         }
     });
 
-    ui.on_select_texture({
-        let view = view.clone();
+    ui.on_set_role({
+        let state = state.clone();
         let refresh = refresh.clone();
-        move |index| {
-            view.borrow_mut().selected_texture = index;
+        move |channel, value: SharedString| {
+            if let Some(index) = combo_index(&ROLE_LABELS, value.as_str()) {
+                let _ = state
+                    .borrow_mut()
+                    .set_channel_role(channel.max(0) as usize, role_from_index(index));
+            }
             refresh();
         }
     });
 
-    ui.on_set_role({
-        let view = view.clone();
+    ui.on_set_extract({
         let state = state.clone();
         let refresh = refresh.clone();
-        move |value: SharedString| {
-            let combo = ROLE_LABELS
-                .iter()
-                .position(|l| *l == value.as_str())
-                .map(|i| i as i32)
-                .unwrap_or(ROLE_LABELS.len() as i32 - 1);
-            let idx = view.borrow().selected_texture;
-            if idx >= 0 {
-                state
-                    .borrow_mut()
-                    .set_texture_role(idx as usize, role_from_combo(combo));
+        move |channel, value: SharedString| {
+            if let Some(index) = combo_index(&EXTRACT_LABELS, value.as_str()) {
+                let _ = state.borrow_mut().set_channel_extract(
+                    channel.max(0) as usize,
+                    extraction_from_index(index),
+                );
+            }
+            refresh();
+        }
+    });
+
+    ui.on_set_invert({
+        let state = state.clone();
+        let refresh = refresh.clone();
+        move |channel, checked| {
+            let channel = channel.max(0) as usize;
+            if channel < pbr_app::CHANNEL_COUNT {
+                // The checkbox shows effective inversion (including auto-invert
+                // of Glossiness/Roughness), so convert back to the preset flag.
+                let auto = state.borrow().slots[channel].auto_invert;
+                let _ = state.borrow_mut().set_channel_invert(channel, checked ^ auto);
             }
             refresh();
         }
@@ -373,108 +479,24 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    ui.on_select_channel({
-        let view = view.clone();
-        let refresh = refresh.clone();
-        move |index| {
-            view.borrow_mut().edit_channel = (index.max(0) as usize).min(3);
-            refresh();
-        }
-    });
-
-    ui.on_set_channel_kind({
+    ui.on_delete_preset({
         let view = view.clone();
         let state = state.clone();
+        let save = save_settings_quiet.clone();
         let refresh = refresh.clone();
-        move |value: SharedString| {
-            let kind = KIND_LABELS
-                .iter()
-                .position(|l| *l == value.as_str())
-                .map(|i| i as i32)
-                .unwrap_or(0);
-            let edit = view.borrow().edit_channel;
-            {
-                let mut st = state.borrow_mut();
-                let active = st.active_preset;
-                if let Some(preset) = st.presets.get_mut(active) {
-                    let mapping = preset.channels.get_mut(edit);
-                    match kind {
-                        0 => mapping.source = ChannelSource::Unbound,
-                        1 => mapping.source = ChannelSource::Constant { value: 0.0 },
-                        2 => mapping.source = ChannelSource::Constant { value: 1.0 },
-                        _ => {
-                            if !matches!(mapping.source, ChannelSource::Role { .. }) {
-                                mapping.source =
-                                    ChannelSource::Role { role: SemanticRole::Roughness };
-                            }
-                        }
-                    }
+        move || {
+            let active = state.borrow().active_preset;
+            let removed = state.borrow_mut().remove_preset(active);
+            let status;
+            match removed {
+                Ok(true) => {
+                    save();
+                    status = "Пресет удалён".to_string();
                 }
+                Ok(false) => status = "Встроенный пресет удалить нельзя".to_string(),
+                Err(e) => status = format!("Ошибка: {e}"),
             }
-            refresh();
-        }
-    });
-
-    ui.on_set_channel_role({
-        let view = view.clone();
-        let state = state.clone();
-        let refresh = refresh.clone();
-        move |value: SharedString| {
-            let combo = ROLE_LABELS
-                .iter()
-                .position(|l| *l == value.as_str())
-                .map(|i| i as i32)
-                .unwrap_or(0);
-            let edit = view.borrow().edit_channel;
-            {
-                let mut st = state.borrow_mut();
-                let active = st.active_preset;
-                if let Some(preset) = st.presets.get_mut(active) {
-                    preset.channels.get_mut(edit).source = ChannelSource::Role {
-                        role: role_from_combo(combo),
-                    };
-                }
-            }
-            refresh();
-        }
-    });
-
-    ui.on_set_channel_extract({
-        let view = view.clone();
-        let state = state.clone();
-        let refresh = refresh.clone();
-        move |value: SharedString| {
-            let combo = EXTRACT_LABELS
-                .iter()
-                .position(|l| *l == value.as_str())
-                .map(|i| i as i32)
-                .unwrap_or(4);
-            let edit = view.borrow().edit_channel;
-            {
-                let mut st = state.borrow_mut();
-                let active = st.active_preset;
-                if let Some(preset) = st.presets.get_mut(active) {
-                    preset.channels.get_mut(edit).extract =
-                        EXTRACTS.get(combo.max(0) as usize).copied().unwrap_or(Extraction::Luminance);
-                }
-            }
-            refresh();
-        }
-    });
-
-    ui.on_set_channel_invert({
-        let view = view.clone();
-        let state = state.clone();
-        let refresh = refresh.clone();
-        move |invert| {
-            let edit = view.borrow().edit_channel;
-            {
-                let mut st = state.borrow_mut();
-                let active = st.active_preset;
-                if let Some(preset) = st.presets.get_mut(active) {
-                    preset.channels.get_mut(edit).invert = invert;
-                }
-            }
+            view.borrow_mut().status = status;
             refresh();
         }
     });
@@ -484,11 +506,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         let refresh = refresh.clone();
-        move |name| {
+        move |name: SharedString| {
             let name = name.trim().to_string();
             if name.is_empty() {
                 return;
             }
+            let mut status = String::new();
             {
                 let mut st = state.borrow_mut();
                 if let Some(active) = st.presets.get(st.active_preset).cloned() {
@@ -497,22 +520,52 @@ fn main() -> Result<(), slint::PlatformError> {
                     copy.builtin = false;
                     st.add_preset(copy);
                     if let Err(e) = st.save_settings(&settings) {
-                        view.borrow_mut().status = format!("Не удалось сохранить настройки: {e}");
+                        status = format!("Не удалось сохранить настройки: {e}");
                     } else {
-                        view.borrow_mut().status = format!("Пресет «{name}» сохранён");
+                        status = format!("Пресет «{name}» сохранён");
                     }
                 }
             }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_preset_name("".into());
             }
+            view.borrow_mut().status = status;
+            refresh();
+        }
+    });
+
+    ui.on_choose_output_folder({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move || {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                state.borrow_mut().set_output_dir(Some(dir));
+                save();
+                view.borrow_mut().status = "Папка вывода изменена".to_string();
+                refresh();
+            }
+        }
+    });
+
+    ui.on_reset_output_folder({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move || {
+            state.borrow_mut().set_output_dir(None);
+            save();
+            view.borrow_mut().status =
+                "Результат сохраняется рядом с первой текстурой".to_string();
             refresh();
         }
     });
 
     ui.on_combine({
-        let view = view.clone();
         let state = state.clone();
+        let view = view.clone();
         let refresh = refresh.clone();
         move || {
             let result = {

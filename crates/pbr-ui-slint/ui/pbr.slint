@@ -1,27 +1,33 @@
-import { Button, ComboBox, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
 
-export struct TextureRow {
-    name: string,
-    role-text: string,
-    confidence-text: string,
-}
-
-export struct ChannelRow {
+export struct ChannelCard {
     letter: string,
-    title: string,
-    detail: string,
+    accent: color,
+    role-title: string,
+    // 0 = empty, 1 = constant 0.0, 2 = constant 1.0, 3 = texture
+    kind: int,
+    has-texture: bool,
+    thumb: image,
+    texture-name: string,
+    texture-role: string,
+    role-index: int,
+    extract-index: int,
+    invert: bool,
+    placeholder: string,
+    missing: bool,
 }
 
 component ActionButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> primary: false;
     in property <bool> enabled: true;
+    in property <bool> large: false;
     callback clicked();
 
-    height: 32px;
-    width: text.preferred-width + 30px;
+    height: root.large ? 42px : 32px;
+    width: text.preferred-width + (root.large ? 40px : 30px);
     border-radius: 8px;
-    background: !root.enabled ? #2a2e36
+    background: !root.enabled ? #23272f
         : root.primary ? (touch.pressed ? #d98e45 : #f2a65a)
         : (touch.pressed ? #2d333e : #252a32);
     border-width: root.primary ? 0px : 1px;
@@ -29,7 +35,7 @@ component ActionButton inherits Rectangle {
 
     text := Text {
         text: root.label;
-        font-size: 13px;
+        font-size: root.large ? 15px : 13px;
         font-weight: root.primary ? 600 : 400;
         color: !root.enabled ? #5f6673 : (root.primary ? #1a1410 : #dfe3ea);
         horizontal-alignment: center;
@@ -54,394 +60,381 @@ component Panel inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "PBR Tools — сборка PBR-текстур";
-    width: 1140px;
-    height: 740px;
+    icon: @image-url("../assets/icon.png");
+    width: 1300px;
+    height: 860px;
     background: #14161b;
     default-font-family: "Segoe UI";
 
     // ---- data from the Rust app layer ----
-    in property <[TextureRow]> textures;
-    in property <[ChannelRow]> channels;
+    in property <[ChannelCard]> cards;
     in property <[string]> presets;
     in property <[string]> roles;
     in property <[string]> extracts;
     in property <[string]> kinds;
-    in property <string> selected-role-text: "Не распознано";
+    in property <int> current-preset: 0;
+    in property <bool> current-preset-builtin: true;
+    in-out property <string> preset-name: "";
     in property <string> preset-description: "";
     in property <string> output-path: "";
+    in property <string> output-folder-text: "";
+    in property <bool> custom-output: false;
     in property <string> status: "";
-    in-out property <string> preset-name: "";
-    in property <int> current-preset: 0;
-    in property <int> selected-texture: -1;
-    in property <int> selected-role-index: 0;
-    in property <int> edit-channel: 0;
-    in property <int> edit-kind: 0;
-    in property <int> edit-role: 0;
-    in property <int> edit-extract: 4;
-    in property <bool> edit-invert: false;
-    in property <bool> has-selection: false;
     in property <bool> can-combine: false;
 
     // ---- user actions ----
-    callback add-files();
-    callback clear-textures();
-    callback remove-selected();
-    callback select-texture(int);
-    callback set-role(string);
     callback select-preset(string);
-    callback select-channel(int);
-    callback set-channel-kind(string);
-    callback set-channel-role(string);
-    callback set-channel-extract(string);
-    callback set-channel-invert(bool);
+    callback delete-preset();
     callback save-preset(string);
+    callback open-texture(int);
+    callback clear-texture(int);
+    callback set-kind(int, string);
+    callback set-role(int, string);
+    callback set-extract(int, string);
+    callback set-invert(int, bool);
+    callback choose-output-folder();
+    callback reset-output-folder();
     callback combine();
+    pure callback accept-drop(data-transfer) -> bool;
+    pure callback drop-on-window(data-transfer) -> bool;
+    pure callback drop-on-channel(int, data-transfer) -> bool;
+
+    // Window-wide drop target (under the content, cards cover their own squares).
+    DropArea {
+        can-drop(event) => { root.accept-drop(event.data) ? DragAction.copy : DragAction.none }
+        dropped(event) => {
+            root.drop-on-window(event.data);
+            return event.proposed-action;
+        }
+    }
 
     VerticalLayout {
         padding: 18px;
         spacing: 12px;
 
-        // Header
+        // ---- Header ----
         HorizontalLayout {
             spacing: 12px;
-            Text {
-                text: "PBR Tools";
-                font-size: 24px;
-                font-weight: 700;
-                color: #f2f4f8;
-                vertical-alignment: center;
+            Image {
+                source: @image-url("../assets/icon.png");
+                width: 38px;
+                height: 38px;
             }
-            Text {
-                text: "сборка каналов из PBR-текстур";
-                font-size: 14px;
-                color: #8b93a1;
-                vertical-alignment: center;
+            VerticalLayout {
+                alignment: center;
+                spacing: 0px;
+                Text {
+                    text: "PBR Tools";
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: #f2f4f8;
+                }
+                Text {
+                    text: "сборка каналов из PBR-текстур";
+                    font-size: 12px;
+                    color: #8b93a1;
+                }
             }
         }
 
+        // ---- Preset bar ----
+        Panel {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Пресет";
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: #e6e8ec;
+                        vertical-alignment: center;
+                    }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: root.presets;
+                        current-index: root.current-preset;
+                        selected(value) => { root.select-preset(value); }
+                    }
+                    LineEdit {
+                        width: 230px;
+                        text: root.preset-name;
+                        edited(text) => { root.preset-name = text; }
+                        placeholder-text: "Имя нового пресета";
+                    }
+                    ActionButton {
+                        label: "Сохранить как пресет";
+                        enabled: root.preset-name != "";
+                        clicked => { root.save-preset(root.preset-name); }
+                    }
+                    ActionButton {
+                        label: "Удалить";
+                        enabled: !root.current-preset-builtin;
+                        clicked => { root.delete-preset(); }
+                    }
+                }
+
+                Text {
+                    text: root.preset-description;
+                    font-size: 12px;
+                    color: #8b93a1;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // ---- Four channel cards ----
         HorizontalLayout {
             spacing: 12px;
-            vertical-stretch: 1;
 
-            // ---------------- Left: textures ----------------
-            VerticalLayout {
-                width: 420px;
-                spacing: 10px;
+            for card[i] in root.cards : Panel {
+                horizontal-stretch: 1;
 
-                Panel {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
 
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Текстуры";
-                                font-size: 15px;
-                                font-weight: 600;
-                                color: #e6e8ec;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            ActionButton { label: "Добавить"; primary: true; clicked => { root.add-files(); } }
-                            ActionButton { label: "Убрать"; enabled: root.has-selection; clicked => { root.remove-selected(); } }
-                            ActionButton { label: "Очистить"; enabled: root.textures.length > 0; clicked => { root.clear-textures(); } }
-                        }
-
-                        ScrollView {
-                            vertical-stretch: 1;
-                            VerticalLayout {
-                                spacing: 4px;
-                                for row[i] in root.textures : Rectangle {
-                                    height: 46px;
-                                    border-radius: 8px;
-                                    background: i == root.selected-texture ? #2b3342 : #22262e;
-                                    border-width: 1px;
-                                    border-color: i == root.selected-texture ? #3d4a60 : transparent;
-
-                                    HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 10px;
-                                        spacing: 8px;
-
-                                        VerticalLayout {
-                                            alignment: center;
-                                            spacing: 1px;
-                                            horizontal-stretch: 1;
-                                            Text {
-                                                text: row.name;
-                                                font-size: 13px;
-                                                color: #e6e8ec;
-                                                overflow: elide;
-                                            }
-                                            Text {
-                                                text: row.confidence-text;
-                                                font-size: 11px;
-                                                color: #7f8796;
-                                                overflow: elide;
-                                            }
-                                        }
-                                        Text {
-                                            text: row.role-text;
-                                            font-size: 12px;
-                                            font-weight: 600;
-                                            color: row.role-text == "Не распознано" ? #e07a6a : #f2a65a;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    TouchArea {
-                                        clicked => { root.select-texture(i); }
-                                    }
-                                }
-
-                                if root.textures.length == 0 : Text {
-                                    text: "Файлы ещё не добавлены";
-                                    font-size: 13px;
-                                    color: #6f7785;
-                                    horizontal-alignment: center;
-                                    height: 48px;
+                    // Card title: channel letter + role name
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 8px;
+                            background: card.accent;
+                            HorizontalLayout {
+                                alignment: center;
+                                Text {
+                                    text: card.letter;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    color: #1a1410;
                                     vertical-alignment: center;
                                 }
                             }
                         }
+                        Text {
+                            text: card.role-title;
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: #e6e8ec;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
 
-                        if root.has-selection : VerticalLayout {
-                            spacing: 6px;
+                    // Texture preview / "+" button / constant placeholder
+                    Rectangle {
+                        height: 200px;
+                        border-radius: 10px;
+                        background: #101318;
+                        border-width: 1px;
+                        border-color: drop.has-drag ? card.accent
+                            : (card.missing ? #8a5136 : #2b303a);
+                        clip: true;
+
+                        if card.kind == 3 && card.has-texture : Image {
+                            source: card.thumb;
+                            width: 100%;
+                            height: 100%;
+                            image-fit: contain;
+                        }
+
+                        if card.kind == 3 && !card.has-texture : VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
                             Text {
-                                text: "Роль выбранной текстуры";
-                                font-size: 12px;
-                                color: #8b93a1;
+                                text: "+";
+                                font-size: 36px;
+                                font-weight: 300;
+                                color: #7f8796;
+                                horizontal-alignment: center;
                             }
-                            ComboBox {
-                                model: root.roles;
-                                current-index: root.selected-role-index;
-                                selected(value) => { root.set-role(value); }
+                            Text {
+                                text: "или перетащите файл";
+                                font-size: 11px;
+                                color: #5f6673;
+                                horizontal-alignment: center;
                             }
+                        }
+
+                        if card.kind != 3 : Text {
+                            text: card.placeholder;
+                            width: 100%;
+                            height: 100%;
+                            font-size: 30px;
+                            color: #4c5361;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        // Click to choose a texture / replace the current one
+                        if card.kind == 3 : TouchArea {
+                            clicked => { root.open-texture(i); }
+                        }
+
+                        // Cross to remove the assigned texture
+                        if card.kind == 3 && card.has-texture : Rectangle {
+                            x: parent.width - 32px;
+                            y: 8px;
+                            width: 24px;
+                            height: 24px;
+                            border-radius: 12px;
+                            background: #1c1f26;
+                            border-width: 1px;
+                            border-color: #3a4150;
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "×";
+                                font-size: 16px;
+                                color: #e6e8ec;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                clicked => { root.clear-texture(i); }
+                            }
+                        }
+
+                        // Drop a file directly onto this channel
+                        drop := DropArea {
+                            can-drop(event) => { root.accept-drop(event.data) ? DragAction.copy : DragAction.none }
+                            dropped(event) => {
+                                root.drop-on-channel(i, event.data);
+                                return event.proposed-action;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: card.texture-name;
+                        font-size: 12px;
+                        color: card.has-texture ? #d5dae3 : #6f7785;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: card.texture-role;
+                        font-size: 11px;
+                        color: card.texture-role == "роль не распознана" ? #e07a6a : #8b93a1;
+                        overflow: elide;
+                        visible: card.texture-role != "";
+                    }
+
+                    // Per-channel options
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Источник"; font-size: 11px; color: #7f8796; }
+                        ComboBox {
+                            model: root.kinds;
+                            current-index: card.kind;
+                            selected(value) => { root.set-kind(i, value); }
+                        }
+                    }
+
+                    if card.kind == 3 : VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Роль текстуры"; font-size: 11px; color: #7f8796; }
+                        ComboBox {
+                            model: root.roles;
+                            current-index: card.role-index;
+                            selected(value) => { root.set-role(i, value); }
+                        }
+                    }
+
+                    if card.kind == 3 : VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Что взять из текстуры"; font-size: 11px; color: #7f8796; }
+                        ComboBox {
+                            model: root.extracts;
+                            current-index: card.extract-index;
+                            selected(value) => { root.set-extract(i, value); }
+                        }
+                    }
+
+                    if card.kind == 3 : VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        CheckBox {
+                            checked: card.invert;
+                            toggled => { root.set-invert(i, self.checked); }
+                        }
+                        Text {
+                            text: "Инверсия";
+                            font-size: 10px;
+                            color: #7f8796;
+                            horizontal-alignment: center;
                         }
                     }
                 }
             }
+        }
 
-            // ---------------- Right: presets + channels + output ----------------
+        Rectangle { vertical-stretch: 1; min-height: 0px; }
+
+        // ---- Output + combine ----
+        Panel {
             VerticalLayout {
-                horizontal-stretch: 1;
-                spacing: 10px;
+                padding: 12px;
+                spacing: 8px;
 
-                Panel {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Пресет";
-                                font-size: 15px;
-                                font-weight: 600;
-                                color: #e6e8ec;
-                                vertical-alignment: center;
-                            }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.presets;
-                                current-index: root.current-preset;
-                                selected(value) => { root.select-preset(value); }
-                            }
-                        }
-
-                        Text {
-                            text: root.preset-description;
-                            font-size: 12px;
-                            color: #8b93a1;
-                            wrap: word-wrap;
-                        }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                text: root.preset-name;
-                                edited(text) => { root.preset-name = text; }
-                                placeholder-text: "Имя нового пресета";
-                            }
-                            ActionButton {
-                                label: "Сохранить как пресет";
-                                enabled: root.preset-name != "";
-                                clicked => { root.save-preset(root.preset-name); }
-                            }
-                        }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Куда сохранять";
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: #e6e8ec;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.output-folder-text;
+                        font-size: 12px;
+                        color: #a7b0bf;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    ActionButton {
+                        label: "Выбрать папку…";
+                        clicked => { root.choose-output-folder(); }
+                    }
+                    ActionButton {
+                        label: "Рядом с текстурой";
+                        enabled: root.custom-output;
+                        clicked => { root.reset-output-folder(); }
                     }
                 }
 
-                Panel {
-                    vertical-stretch: 1;
+                HorizontalLayout {
+                    spacing: 12px;
                     VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        alignment: center;
                         Text {
-                            text: "Каналы результата";
-                            font-size: 15px;
-                            font-weight: 600;
-                            color: #e6e8ec;
-                        }
-
-                        VerticalLayout {
-                            spacing: 4px;
-                            for ch[j] in root.channels : Rectangle {
-                                height: 54px;
-                                border-radius: 8px;
-                                background: j == root.edit-channel ? #2b3342 : #22262e;
-                                border-width: 1px;
-                                border-color: j == root.edit-channel ? #3d4a60 : transparent;
-
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    spacing: 10px;
-
-                                    Rectangle {
-                                        width: 30px;
-                                        height: 30px;
-                                        border-radius: 8px;
-                                        background: #f2a65a;
-                                        Text {
-                                            width: parent.width;
-                                            height: parent.height;
-                                            text: ch.letter;
-                                            font-size: 14px;
-                                            font-weight: 700;
-                                            color: #1a1410;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    VerticalLayout {
-                                        alignment: center;
-                                        spacing: 1px;
-                                        horizontal-stretch: 1;
-                                        Text {
-                                            text: ch.title;
-                                            font-size: 13px;
-                                            color: #e6e8ec;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: ch.detail;
-                                            font-size: 11px;
-                                            color: #7f8796;
-                                            overflow: elide;
-                                        }
-                                    }
-                                }
-
-                                TouchArea {
-                                    clicked => { root.select-channel(j); }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Panel {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-
-                        Text {
-                            text: "Редактор выбранного канала";
-                            font-size: 15px;
-                            font-weight: 600;
-                            color: #e6e8ec;
-                        }
-
-                        HorizontalLayout {
-                            spacing: 10px;
-
-                            VerticalLayout {
-                                spacing: 4px;
-                                horizontal-stretch: 1;
-                                Text { text: "Источник"; font-size: 12px; color: #8b93a1; }
-                                ComboBox {
-                                    model: root.kinds;
-                                    current-index: root.edit-kind;
-                                    selected(value) => { root.set-channel-kind(value); }
-                                }
-                            }
-
-                            VerticalLayout {
-                                spacing: 4px;
-                                horizontal-stretch: 1;
-                                Text { text: "Роль текстуры"; font-size: 12px; color: root.edit-kind == 3 ? #8b93a1 : #4c5361; }
-                                ComboBox {
-                                    enabled: root.edit-kind == 3;
-                                    model: root.roles;
-                                    current-index: root.edit-role;
-                                    selected(value) => { root.set-channel-role(value); }
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 10px;
-
-                            VerticalLayout {
-                                spacing: 4px;
-                                horizontal-stretch: 1;
-                                Text { text: "Что взять из текстуры"; font-size: 12px; color: #8b93a1; }
-                                ComboBox {
-                                    enabled: root.edit-kind == 3;
-                                    model: root.extracts;
-                                    current-index: root.edit-extract;
-                                    selected(value) => { root.set-channel-extract(value); }
-                                }
-                            }
-
-                            VerticalLayout {
-                                spacing: 4px;
-                                horizontal-stretch: 1;
-                                Text { text: "Инверсия"; font-size: 12px; color: #8b93a1; }
-                                CheckBox {
-                                    checked: root.edit-invert;
-                                    toggled => { root.set-channel-invert(self.checked); }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Panel {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 8px;
-
-                        Text {
-                            text: root.output-path == "" ? "Результат: путь появится после загрузки текстур" : "Результат: " + root.output-path;
+                            text: root.output-path == "" ? "Результат: —" : "Результат: " + root.output-path;
                             font-size: 12px;
                             color: #8b93a1;
                             overflow: elide;
                         }
-
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text {
-                                text: root.status;
-                                font-size: 12px;
-                                color: #a7b0bf;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                wrap: word-wrap;
-                            }
-                            ActionButton {
-                                label: "Скомбинировать";
-                                primary: true;
-                                enabled: root.can-combine;
-                                clicked => { root.combine(); }
-                            }
+                        Text {
+                            text: root.status;
+                            font-size: 12px;
+                            color: #a7b0bf;
+                            overflow: elide;
+                            visible: root.status != "";
                         }
+                    }
+                    ActionButton {
+                        label: "Скомбинировать";
+                        primary: true;
+                        large: true;
+                        enabled: root.can-combine;
+                        clicked => { root.combine(); }
                     }
                 }
             }

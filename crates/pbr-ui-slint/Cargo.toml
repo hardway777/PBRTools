@@ -8,8 +8,10 @@ license.workspace = true
 [dependencies]
 pbr-core = { path = "../pbr-core" }
 pbr-app = { path = "../pbr-app" }
+image.workspace = true
 slint = "1"
 rfd = "0.15"
 
 [build-dependencies]
 slint-build = "1"
+winres = "0.1"
