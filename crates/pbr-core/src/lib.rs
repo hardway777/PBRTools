@@ -1,0 +1,19 @@
+//! Core of PBR Tools. Knows nothing about any UI framework.
+//!
+//! Layers:
+//! - [`role`]      — semantic meaning of a texture (albedo, roughness, ...)
+//! - [`recognize`] — fuzzy detection of a role by file name, with user-editable rules
+//! - [`preset`]    — how output channels R/G/B/A are assembled from source roles
+//! - [`pack`]      — actual pixel operations
+
+pub mod pack;
+pub mod preset;
+pub mod recognize;
+pub mod role;
+
+pub use pack::{PackError, Plane, combine_planes, plane_from_image};
+pub use preset::{
+    ChannelLayout, ChannelMapping, ChannelSource, Extraction, OutputFormat, OutputSettings, Preset,
+};
+pub use recognize::{RecognitionResult, RecognitionRule, Recognizer, RuleSet, RuleSetError};
+pub use role::SemanticRole;
