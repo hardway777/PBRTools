@@ -314,6 +314,29 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // ---- callbacks ----
 
+    ui.on_add_files({
+        let view = view.clone();
+        let state = state.clone();
+        let refresh = refresh.clone();
+        move || {
+            if let Some(paths) = rfd::FileDialog::new()
+                .add_filter("Текстуры", &IMAGE_EXTENSIONS)
+                .pick_files()
+            {
+                let res = state.borrow_mut().assign_files_auto(paths);
+                let mut status = format!("Размещено файлов: {}", res.assigned.len());
+                if !res.unplaced.is_empty() {
+                    status.push_str(&format!(
+                        ", не размещено: {} (нет подходящего канала в пресете)",
+                        res.unplaced.len()
+                    ));
+                }
+                view.borrow_mut().status = status;
+                refresh();
+            }
+        }
+    });
+
     ui.on_open_texture({
         let view = view.clone();
         let state = state.clone();

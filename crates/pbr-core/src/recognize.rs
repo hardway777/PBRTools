@@ -80,6 +80,7 @@ impl RuleSet {
             ("^diff$", 0.95, false),
             ("^colou?r$", 0.9, false),
             ("^bc$", 0.9, false),
+            ("^col$", 0.8, false),
             ("диффуз", 1.0, false),
             ("альбедо", 1.0, false),
             ("цвет", 0.85, false),
@@ -141,6 +142,8 @@ impl RuleSet {
             ("glossiness", 1.0, false),
             ("^gloss$", 0.9, false),
             ("^gls$", 0.9, false),
+            ("smoothness", 1.0, true),
+            ("^smooth$", 0.9, false),
             ("гладк", 0.9, false),
             ("глянец", 0.9, false),
         ] {
@@ -481,6 +484,39 @@ mod tests {
         assert_eq!(role("камень_затенение.png"), SemanticRole::AmbientOcclusion);
         assert_eq!(role("камень_спекуляр.png"), SemanticRole::Specular);
         assert_eq!(role("камень_альбедо.png"), SemanticRole::BaseColor);
+    }
+
+    #[test]
+    fn recognizes_real_world_naming_schemes() {
+        // Quixel / Megascans style
+        assert_eq!(role("T_Rock_BaseColor_2K.png"), SemanticRole::BaseColor);
+        assert_eq!(role("T_Rock_Roughness_2K.png"), SemanticRole::Roughness);
+        assert_eq!(role("T_Rock_Metalness_2K.png"), SemanticRole::Metallic);
+        assert_eq!(role("T_Rock_AO_2K.png"), SemanticRole::AmbientOcclusion);
+        assert_eq!(role("T_Rock_Normal_2K.png"), SemanticRole::Normal);
+        // ambientCG style
+        assert_eq!(role("Bricks075A_2K-JPG_Color.jpg"), SemanticRole::BaseColor);
+        assert_eq!(
+            role("Bricks075A_2K-JPG_AmbientOcclusion.jpg"),
+            SemanticRole::AmbientOcclusion
+        );
+        assert_eq!(role("Bricks075A_2K-JPG_Roughness.jpg"), SemanticRole::Roughness);
+        assert_eq!(role("Bricks075A_2K-JPG_Metalness.jpg"), SemanticRole::Metallic);
+        assert_eq!(role("Bricks075A_2K-JPG_Displacement.jpg"), SemanticRole::Height);
+        // Poly Haven style
+        assert_eq!(role("brick_wall_02_diff_2k.jpg"), SemanticRole::BaseColor);
+        assert_eq!(role("brick_wall_02_rough_2k.jpg"), SemanticRole::Roughness);
+        assert_eq!(role("brick_wall_02_nor_gl_2k.jpg"), SemanticRole::Normal);
+        assert_eq!(role("brick_wall_02_disp_2k.jpg"), SemanticRole::Height);
+        assert_eq!(role("brick_wall_02_arm_2k.jpg"), SemanticRole::Unknown); // packed, ambiguous
+        // textures.com style and short tokens
+        assert_eq!(role("Metal_Plate_02_Specular.jpg"), SemanticRole::Specular);
+        assert_eq!(role("wood_planks_col.png"), SemanticRole::BaseColor);
+        assert_eq!(role("wood_planks_opacity.png"), SemanticRole::Opacity);
+        assert_eq!(role("rubble_mask.tga"), SemanticRole::Opacity);
+        // Unity Smoothness is inverse roughness -> detected as Glossiness
+        assert_eq!(role("unity_metal_Smoothness.png"), SemanticRole::Glossiness);
+        assert_eq!(role("Glass_gloss.png"), SemanticRole::Glossiness);
     }
 
     #[test]

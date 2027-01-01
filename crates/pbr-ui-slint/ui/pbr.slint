@@ -1,4 +1,4 @@
-import { ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
+import { ComboBox, LineEdit } from "std-widgets.slint";
 
 export struct ChannelCard {
     letter: string,
@@ -24,9 +24,9 @@ component ActionButton inherits Rectangle {
     in property <bool> large: false;
     callback clicked();
 
-    height: root.large ? 42px : 32px;
-    width: text.preferred-width + (root.large ? 40px : 30px);
-    border-radius: 8px;
+    height: root.large ? 36px : 29px;
+    width: text.preferred-width + (root.large ? 36px : 26px);
+    border-radius: 7px;
     background: !root.enabled ? #23272f
         : root.primary ? (touch.pressed ? #d98e45 : #f2a65a)
         : (touch.pressed ? #2d333e : #252a32);
@@ -35,7 +35,7 @@ component ActionButton inherits Rectangle {
 
     text := Text {
         text: root.label;
-        font-size: root.large ? 15px : 13px;
+        font-size: root.large ? 14px : 12px;
         font-weight: root.primary ? 600 : 400;
         color: !root.enabled ? #5f6673 : (root.primary ? #1a1410 : #dfe3ea);
         horizontal-alignment: center;
@@ -51,8 +51,38 @@ component ActionButton inherits Rectangle {
     }
 }
 
+// Compact custom checkbox: the hit area is the whole row around it, the mark
+// is drawn by us so it stays perfectly centred and looks the same on any DPI.
+component CheckToggle inherits Rectangle {
+    in property <bool> checked: false;
+    callback toggled(bool);
+
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: root.checked ? #f2a65a : #101318;
+    border-width: 1px;
+    border-color: root.checked ? #f2a65a : #4a5263;
+
+    Text {
+        text: "✓";
+        width: 100%;
+        height: 100%;
+        font-size: 12px;
+        font-weight: 700;
+        color: #1a1410;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        visible: root.checked;
+    }
+
+    TouchArea {
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
 component Panel inherits Rectangle {
-    border-radius: 12px;
+    border-radius: 10px;
     background: #1c1f26;
     border-width: 1px;
     border-color: #2b303a;
@@ -61,8 +91,10 @@ component Panel inherits Rectangle {
 export component MainWindow inherits Window {
     title: "PBR Tools — сборка PBR-текстур";
     icon: @image-url("../assets/icon.png");
-    width: 1300px;
-    height: 860px;
+    preferred-width: 1180px;
+    preferred-height: 720px;
+    min-width: 1080px;
+    min-height: 690px;
     background: #14161b;
     default-font-family: "Segoe UI";
 
@@ -83,6 +115,7 @@ export component MainWindow inherits Window {
     in property <bool> can-combine: false;
 
     // ---- user actions ----
+    callback add-files();
     callback select-preset(string);
     callback delete-preset();
     callback save-preset(string);
@@ -109,57 +142,64 @@ export component MainWindow inherits Window {
     }
 
     VerticalLayout {
-        padding: 18px;
-        spacing: 12px;
+        padding: 14px;
+        spacing: 10px;
 
         // ---- Header ----
         HorizontalLayout {
-            spacing: 12px;
+            spacing: 10px;
             Image {
                 source: @image-url("../assets/icon.png");
-                width: 38px;
-                height: 38px;
+                width: 30px;
+                height: 30px;
             }
             VerticalLayout {
                 alignment: center;
                 spacing: 0px;
                 Text {
                     text: "PBR Tools";
-                    font-size: 22px;
+                    font-size: 19px;
                     font-weight: 700;
                     color: #f2f4f8;
                 }
                 Text {
                     text: "сборка каналов из PBR-текстур";
-                    font-size: 12px;
+                    font-size: 11px;
                     color: #8b93a1;
                 }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ActionButton {
+                label: "Добавить файлы…";
+                clicked => { root.add-files(); }
             }
         }
 
         // ---- Preset bar ----
         Panel {
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: 10px;
+                spacing: 6px;
 
                 HorizontalLayout {
                     spacing: 8px;
                     Text {
                         text: "Пресет";
-                        font-size: 14px;
+                        font-size: 13px;
                         font-weight: 600;
                         color: #e6e8ec;
                         vertical-alignment: center;
                     }
                     ComboBox {
+                        height: 30px;
                         horizontal-stretch: 1;
                         model: root.presets;
                         current-index: root.current-preset;
                         selected(value) => { root.select-preset(value); }
                     }
                     LineEdit {
-                        width: 230px;
+                        height: 30px;
+                        width: 210px;
                         text: root.preset-name;
                         edited(text) => { root.preset-name = text; }
                         placeholder-text: "Имя нового пресета";
@@ -178,37 +218,41 @@ export component MainWindow inherits Window {
 
                 Text {
                     text: root.preset-description;
-                    font-size: 12px;
+                    font-size: 11px;
                     color: #8b93a1;
                     wrap: word-wrap;
                 }
             }
         }
 
-        // ---- Four channel cards ----
+        // ---- Four equal channel cards ----
         HorizontalLayout {
             spacing: 12px;
 
             for card[i] in root.cards : Panel {
+                // Equal widths regardless of how much content a card has:
+                // zero preferred width + stretch 1 => the row splits evenly.
                 horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
 
                 VerticalLayout {
-                    padding: 12px;
-                    spacing: 8px;
+                    padding: 10px;
+                    spacing: 6px;
 
                     // Card title: channel letter + role name
                     HorizontalLayout {
                         spacing: 8px;
                         Rectangle {
-                            width: 28px;
-                            height: 28px;
-                            border-radius: 8px;
+                            width: 26px;
+                            height: 26px;
+                            border-radius: 7px;
                             background: card.accent;
                             HorizontalLayout {
                                 alignment: center;
                                 Text {
                                     text: card.letter;
-                                    font-size: 14px;
+                                    font-size: 13px;
                                     font-weight: 700;
                                     color: #1a1410;
                                     vertical-alignment: center;
@@ -217,7 +261,7 @@ export component MainWindow inherits Window {
                         }
                         Text {
                             text: card.role-title;
-                            font-size: 14px;
+                            font-size: 13px;
                             font-weight: 600;
                             color: #e6e8ec;
                             vertical-alignment: center;
@@ -228,8 +272,8 @@ export component MainWindow inherits Window {
 
                     // Texture preview / "+" button / constant placeholder
                     Rectangle {
-                        height: 200px;
-                        border-radius: 10px;
+                        height: 150px;
+                        border-radius: 9px;
                         background: #101318;
                         border-width: 1px;
                         border-color: drop.has-drag ? card.accent
@@ -245,17 +289,17 @@ export component MainWindow inherits Window {
 
                         if card.kind == 3 && !card.has-texture : VerticalLayout {
                             alignment: center;
-                            spacing: 2px;
+                            spacing: 0px;
                             Text {
                                 text: "+";
-                                font-size: 36px;
+                                font-size: 30px;
                                 font-weight: 300;
                                 color: #7f8796;
                                 horizontal-alignment: center;
                             }
                             Text {
                                 text: "или перетащите файл";
-                                font-size: 11px;
+                                font-size: 10px;
                                 color: #5f6673;
                                 horizontal-alignment: center;
                             }
@@ -265,7 +309,7 @@ export component MainWindow inherits Window {
                             text: card.placeholder;
                             width: 100%;
                             height: 100%;
-                            font-size: 30px;
+                            font-size: 26px;
                             color: #4c5361;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -278,11 +322,11 @@ export component MainWindow inherits Window {
 
                         // Cross to remove the assigned texture
                         if card.kind == 3 && card.has-texture : Rectangle {
-                            x: parent.width - 32px;
-                            y: 8px;
-                            width: 24px;
-                            height: 24px;
-                            border-radius: 12px;
+                            x: parent.width - 28px;
+                            y: 6px;
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 11px;
                             background: #1c1f26;
                             border-width: 1px;
                             border-color: #3a4150;
@@ -290,7 +334,7 @@ export component MainWindow inherits Window {
                                 width: 100%;
                                 height: 100%;
                                 text: "×";
-                                font-size: 16px;
+                                font-size: 14px;
                                 color: #e6e8ec;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -310,25 +354,25 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Text {
+                    if card.kind == 3 : Text {
                         text: card.texture-name;
-                        font-size: 12px;
+                        font-size: 11px;
                         color: card.has-texture ? #d5dae3 : #6f7785;
                         overflow: elide;
                     }
-                    Text {
+                    if card.kind == 3 && card.texture-role != "" : Text {
                         text: card.texture-role;
-                        font-size: 11px;
+                        font-size: 10px;
                         color: card.texture-role == "роль не распознана" ? #e07a6a : #8b93a1;
                         overflow: elide;
-                        visible: card.texture-role != "";
                     }
 
                     // Per-channel options
                     VerticalLayout {
-                        spacing: 2px;
-                        Text { text: "Источник"; font-size: 11px; color: #7f8796; }
+                        spacing: 1px;
+                        Text { text: "Источник"; font-size: 10px; color: #7f8796; }
                         ComboBox {
+                            height: 30px;
                             model: root.kinds;
                             current-index: card.kind;
                             selected(value) => { root.set-kind(i, value); }
@@ -336,9 +380,10 @@ export component MainWindow inherits Window {
                     }
 
                     if card.kind == 3 : VerticalLayout {
-                        spacing: 2px;
-                        Text { text: "Роль текстуры"; font-size: 11px; color: #7f8796; }
+                        spacing: 1px;
+                        Text { text: "Роль текстуры"; font-size: 10px; color: #7f8796; }
                         ComboBox {
+                            height: 30px;
                             model: root.roles;
                             current-index: card.role-index;
                             selected(value) => { root.set-role(i, value); }
@@ -346,9 +391,10 @@ export component MainWindow inherits Window {
                     }
 
                     if card.kind == 3 : VerticalLayout {
-                        spacing: 2px;
-                        Text { text: "Что взять из текстуры"; font-size: 11px; color: #7f8796; }
+                        spacing: 1px;
+                        Text { text: "Что взять из текстуры"; font-size: 10px; color: #7f8796; }
                         ComboBox {
+                            height: 30px;
                             model: root.extracts;
                             current-index: card.extract-index;
                             selected(value) => { root.set-extract(i, value); }
@@ -356,11 +402,13 @@ export component MainWindow inherits Window {
                     }
 
                     if card.kind == 3 : VerticalLayout {
-                        alignment: center;
                         spacing: 2px;
-                        CheckBox {
-                            checked: card.invert;
-                            toggled => { root.set-invert(i, self.checked); }
+                        HorizontalLayout {
+                            alignment: center;
+                            CheckToggle {
+                                checked: card.invert;
+                                toggled(checked) => { root.set-invert(i, checked); }
+                            }
                         }
                         Text {
                             text: "Инверсия";
@@ -369,6 +417,10 @@ export component MainWindow inherits Window {
                             horizontal-alignment: center;
                         }
                     }
+
+                    // Keep controls packed at the top when the card is taller
+                    // than its content (e.g. constant/empty channels).
+                    Rectangle { vertical-stretch: 1; min-height: 0px; }
                 }
             }
         }
@@ -378,21 +430,21 @@ export component MainWindow inherits Window {
         // ---- Output + combine ----
         Panel {
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: 10px;
+                spacing: 6px;
 
                 HorizontalLayout {
                     spacing: 8px;
                     Text {
                         text: "Куда сохранять";
-                        font-size: 13px;
+                        font-size: 12px;
                         font-weight: 600;
                         color: #e6e8ec;
                         vertical-alignment: center;
                     }
                     Text {
                         text: root.output-folder-text;
-                        font-size: 12px;
+                        font-size: 11px;
                         color: #a7b0bf;
                         vertical-alignment: center;
                         overflow: elide;
@@ -412,18 +464,18 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 12px;
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: 1px;
                         horizontal-stretch: 1;
                         alignment: center;
                         Text {
                             text: root.output-path == "" ? "Результат: —" : "Результат: " + root.output-path;
-                            font-size: 12px;
+                            font-size: 11px;
                             color: #8b93a1;
                             overflow: elide;
                         }
                         Text {
                             text: root.status;
-                            font-size: 12px;
+                            font-size: 11px;
                             color: #a7b0bf;
                             overflow: elide;
                             visible: root.status != "";
