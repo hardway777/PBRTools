@@ -559,6 +559,10 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_nm_invert_height(params.invert_height);
             ui.set_nm_height_in_alpha(params.height_in_alpha);
             ui.set_nm_deband(params.deband);
+            ui.set_nm_deband_strength(params.deband_strength);
+            ui.set_nm_deband_strength_label(format!("{:.0}", params.deband_strength).into());
+            ui.set_nm_deband_threshold(params.deband_threshold);
+            ui.set_nm_deband_threshold_label(format!("{:.2}", params.deband_threshold).into());
 
             // Normal-map presets.
             let nm_names: Vec<String> = state
@@ -1314,6 +1318,40 @@ fn main() -> Result<(), slint::PlatformError> {
         let refresh = refresh.clone();
         move |checked: bool| {
             state.borrow_mut().normal_params.deband = checked;
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_deband_strength({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |value: f32| {
+            let mut st = state.borrow_mut();
+            let p = &mut st.normal_params;
+            p.deband_strength = value.clamp(
+                pbr_core::MIN_DEBAND_STRENGTH,
+                pbr_core::MAX_DEBAND_STRENGTH,
+            );
+            drop(st);
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_deband_threshold({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |value: f32| {
+            let mut st = state.borrow_mut();
+            let p = &mut st.normal_params;
+            p.deband_threshold = value.clamp(
+                pbr_core::MIN_DEBAND_THRESHOLD,
+                pbr_core::MAX_DEBAND_THRESHOLD,
+            );
+            drop(st);
             save();
             refresh();
         }

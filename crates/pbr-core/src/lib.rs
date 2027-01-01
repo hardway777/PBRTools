@@ -19,7 +19,8 @@ pub use preset::{
     ChannelLayout, ChannelMapping, ChannelSource, Extraction, OutputFormat, OutputSettings, Preset,
 };
 pub use normal_map::{
-    HeightField, MAX_RADIUS, MAX_SMOOTHING, NormalFormat, NormalMapParams, NormalMethod,
+    HeightField, MAX_DEBAND_STRENGTH, MAX_DEBAND_THRESHOLD, MAX_RADIUS, MAX_SMOOTHING,
+    MIN_DEBAND_STRENGTH, MIN_DEBAND_THRESHOLD, NormalFormat, NormalMapParams, NormalMethod,
     NormalPreset, center_crop, height_to_rgba, load_height, normal_map, preprocess,
 };
 pub use recognize::{RecognitionResult, RecognitionRule, Recognizer, RuleSet, RuleSetError};

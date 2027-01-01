@@ -111,6 +111,13 @@ pub struct NormalMapParams {
     /// Edge-aware "smart" smoothing (de-banding): removes quantization
     /// staircases on smooth ramps while keeping real height edges sharp.
     pub deband: bool,
+    /// Smart smoothing strength: radius of the averaging window in pixels
+    /// (1..=MAX_DEBAND_STRENGTH). Larger = smoother plateaus and ramps.
+    pub deband_strength: f32,
+    /// Smart smoothing threshold in height units (0..=MAX_DEBAND_THRESHOLD):
+    /// neighbouring pixels that differ by more than this are treated as an
+    /// edge, and smoothing never crosses it.
+    pub deband_threshold: f32,
     /// Normal strength multiplier (1.0 = neutral).
     pub strength: f32,
     /// Upper limit of the strength slider (UI parameter, kept in presets).
@@ -129,6 +136,8 @@ impl Default for NormalMapParams {
             radius: 1,
             smoothing: 0,
             deband: false,
+            deband_strength: 3.0,
+            deband_threshold: 0.04,
             strength: 1.0,
             strength_max: 5.0,
             invert_height: false,
@@ -141,6 +150,10 @@ pub const MAX_RADIUS: u32 = 8;
 pub const MAX_SMOOTHING: u32 = 8;
 pub const MIN_STRENGTH_MAX: f32 = 0.5;
 pub const MAX_STRENGTH_MAX: f32 = 50.0;
+pub const MIN_DEBAND_STRENGTH: f32 = 1.0;
+pub const MAX_DEBAND_STRENGTH: f32 = 8.0;
+pub const MIN_DEBAND_THRESHOLD: f32 = 0.002;
+pub const MAX_DEBAND_THRESHOLD: f32 = 0.5;
 
 impl NormalMapParams {
     /// Clamp the parameters into their valid ranges.
@@ -148,6 +161,16 @@ impl NormalMapParams {
         let mut p = self.clone();
         p.radius = p.radius.clamp(1, MAX_RADIUS);
         p.smoothing = p.smoothing.min(MAX_SMOOTHING);
+        p.deband_strength = if p.deband_strength.is_finite() {
+            p.deband_strength.clamp(MIN_DEBAND_STRENGTH, MAX_DEBAND_STRENGTH)
+        } else {
+            Self::default().deband_strength
+        };
+        p.deband_threshold = if p.deband_threshold.is_finite() {
+            p.deband_threshold.clamp(MIN_DEBAND_THRESHOLD, MAX_DEBAND_THRESHOLD)
+        } else {
+            Self::default().deband_threshold
+        };
         p.strength_max = if p.strength_max.is_finite() {
             p.strength_max.clamp(MIN_STRENGTH_MAX, MAX_STRENGTH_MAX)
         } else {
@@ -312,7 +335,7 @@ pub fn preprocess(field: &HeightField, params: &NormalMapParams) -> HeightField 
         data = box_blur(&data, w, h, params.smoothing as usize);
     }
     if params.deband {
-        data = deband(&data, w, h, DEBAND_RADIUS, DEBAND_SIGMA);
+        data = smart_smooth(&data, w, h, params.deband_strength, params.deband_threshold);
     }
     HeightField {
         width: field.width,
@@ -353,12 +376,6 @@ pub fn center_crop(field: &HeightField, side: u32) -> HeightField {
         data,
     }
 }
-
-/// Radius and range sigma of the edge-aware de-banding filter.
-const DEBAND_RADIUS: usize = 2;
-/// Range sigma in height units (~5/255): quantization steps are much smaller
-/// and get averaged away, real height edges (larger jumps) stay intact.
-const DEBAND_SIGMA: f32 = 0.02;
 
 pub fn normal_map(field: &HeightField, params: &NormalMapParams) -> RgbaImage {
     let w = field.width as usize;
@@ -463,33 +480,89 @@ fn gradient(
     }
 }
 
-/// Edge-aware (bilateral) smoothing for de-banding. Neighbours are weighted
-/// by spatial distance and by height similarity: small quantization steps are
-/// blended into a smooth ramp while real edges (large height jumps) survive.
-fn deband(src: &[f32], w: usize, h: usize, r: usize, sigma_range: f32) -> Vec<f32> {
-    let r = r as isize;
-    let sigma_spatial = (r as f32).max(1.0) * 0.5;
+/// Edge-aware "smart" smoothing for de-banding.
+///
+/// Two steps, as the name suggests:
+/// 1. Find edges: a pixel is an edge when it differs from a 4-neighbour by
+///    more than `threshold` (height units, 0..1). Pixels connected through
+///    non-edge links form a region.
+/// 2. Smooth inside regions only: every pixel is replaced by a Gaussian
+///    average of its neighbours *from the same region* within a radius of
+///    `strength` pixels. Quantization stairs and noise on smooth ramps sit
+///    inside one region and get blended into a smooth ramp, while real
+///    height jumps stay sharp because averaging never crosses an edge.
+fn smart_smooth(src: &[f32], w: usize, h: usize, strength: f32, threshold: f32) -> Vec<f32> {
+    let radius = strength.round().clamp(MIN_DEBAND_STRENGTH, MAX_DEBAND_STRENGTH) as isize;
+    let sigma = radius as f32 * 0.5;
+    let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
+
+    // 1. Connected regions through non-edge links (union-find, row-major).
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let p = parent[x as usize];
+            parent[x as usize] = parent[p as usize];
+            x = p;
+        }
+        x
+    }
+    let mut parent: Vec<u32> = (0..(w * h) as u32).collect();
+    fn union(parent: &mut [u32], a: u32, b: u32) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[ra.max(rb) as usize] = ra.min(rb);
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x + 1 < w && (src[i] - src[i + 1]).abs() <= threshold {
+                union(&mut parent, i as u32, (i + 1) as u32);
+            }
+            if y + 1 < h && (src[i] - src[i + w]).abs() <= threshold {
+                union(&mut parent, i as u32, (i + w) as u32);
+            }
+        }
+    }
+    let mut labels = vec![0u32; w * h];
+    for (i, slot) in labels.iter_mut().enumerate() {
+        *slot = find(&mut parent, i as u32);
+    }
+
+    // Precompute the spatial Gaussian kernel.
+    let side = (2 * radius + 1) as usize;
+    let mut kernel = vec![0.0_f32; side * side];
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let d2 = (dx * dx + dy * dy) as f32;
+            kernel[(dy + radius) as usize * side + (dx + radius) as usize] =
+                (-d2 * inv_two_sigma2).exp();
+        }
+    }
+
+    // 2. Region-restricted Gaussian average, parallel over rows.
     let mut out = vec![0.0_f32; w * h];
-    let inv_two_sr2 = 1.0 / (2.0 * sigma_range * sigma_range);
     out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, slot) in row.iter_mut().enumerate() {
-            let center = src[y * w + x];
+            let center = y * w + x;
+            let label = labels[center];
             let mut sum = 0.0_f32;
             let mut wsum = 0.0_f32;
-            for dy in -r..=r {
+            for dy in -radius..=radius {
                 let yy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
-                for dx in -r..=r {
+                let krow = (dy + radius) as usize * side;
+                for dx in -radius..=radius {
                     let xx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
-                    let v = src[yy * w + xx];
-                    let d = v - center;
-                    let ws = (-(dx * dx + dy * dy) as f32 / (2.0 * sigma_spatial * sigma_spatial)).exp();
-                    let wr = (-(d * d) * inv_two_sr2).exp();
-                    let weight = ws * wr;
-                    sum += v * weight;
-                    wsum += weight;
+                    let j = yy * w + xx;
+                    if labels[j] != label {
+                        continue;
+                    }
+                    let k = kernel[krow + (dx + radius) as usize];
+                    sum += src[j] * k;
+                    wsum += k;
                 }
             }
-            *slot = if wsum > 0.0 { sum / wsum } else { center };
+            *slot = if wsum > 0.0 { sum / wsum } else { src[center] };
         }
     });
     out
@@ -717,6 +790,44 @@ mod tests {
             "hard edge should survive, gap was {}",
             after - before
         );
+    }
+
+    #[test]
+    fn smart_smoothing_threshold_controls_what_counts_as_an_edge() {
+        // Ramp then a moderate jump (~0.22): a low threshold protects the
+        // edge, a high threshold treats it as part of the ramp and blurs it.
+        let w = 40u32;
+        let h = 5u32;
+        let mut data = Vec::new();
+        for _ in 0..h {
+            for x in 0..w {
+                let v = if x < 20 { ((x / 4) as f32) / 255.0 } else { 0.3 };
+                data.push(v);
+            }
+        }
+        let field = HeightField { width: w, height: h, data };
+        let mut params = NormalMapParams::default();
+        params.deband = true;
+        params.deband_strength = 3.0;
+        params.deband_threshold = 0.04;
+        let sharp_edge = preprocess(&field, &params);
+        let gap = sharp_edge.data[(2 * w + 20) as usize] - sharp_edge.data[(2 * w + 19) as usize];
+        assert!(gap > 0.18, "low threshold must keep the edge, gap {gap}");
+
+        params.deband_threshold = 0.5;
+        let soft_edge = preprocess(&field, &params);
+        let gap2 = soft_edge.data[(2 * w + 20) as usize] - soft_edge.data[(2 * w + 19) as usize];
+        assert!(gap2 < gap - 0.05, "high threshold should blur the edge: {gap2} vs {gap}");
+
+        // Sanitized ranges.
+        let mut p = NormalMapParams::default();
+        assert_eq!(p.deband_strength, 3.0);
+        assert_eq!(p.deband_threshold, 0.04);
+        p.deband_strength = 100.0;
+        p.deband_threshold = -1.0;
+        let q = p.sanitized();
+        assert_eq!(q.deband_strength, MAX_DEBAND_STRENGTH);
+        assert_eq!(q.deband_threshold, MIN_DEBAND_THRESHOLD);
     }
 
     #[test]
