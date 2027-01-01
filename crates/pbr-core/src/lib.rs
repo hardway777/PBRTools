@@ -11,7 +11,7 @@ pub mod preset;
 pub mod recognize;
 pub mod role;
 
-pub use pack::{PackError, Plane, combine_planes, plane_from_image};
+pub use pack::{PackError, Plane, combine_planes, encode_rgba, load_rgba, save_rgba};
 pub use preset::{
     ChannelLayout, ChannelMapping, ChannelSource, Extraction, OutputFormat, OutputSettings, Preset,
 };

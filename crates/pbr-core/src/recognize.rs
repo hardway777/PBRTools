@@ -229,6 +229,7 @@ pub struct RecognitionResult {
     pub scores: Vec<(SemanticRole, f64)>,
 }
 
+#[derive(Debug, Clone)]
 struct CompiledRule {
     role: SemanticRole,
     regex: Regex,
