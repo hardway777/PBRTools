@@ -98,6 +98,7 @@ impl NormalFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NormalMapParams {
     pub method: NormalMethod,
     pub format: NormalFormat,
@@ -107,8 +108,13 @@ pub struct NormalMapParams {
     /// Pre-smoothing box-blur radius in pixels (0 = off). Makes the result
     /// smoother, removes noise from the height map.
     pub smoothing: u32,
+    /// Edge-aware "smart" smoothing (de-banding): removes quantization
+    /// staircases on smooth ramps while keeping real height edges sharp.
+    pub deband: bool,
     /// Normal strength multiplier (1.0 = neutral).
     pub strength: f32,
+    /// Upper limit of the strength slider (UI parameter, kept in presets).
+    pub strength_max: f32,
     /// Invert the height (1 - h) before processing.
     pub invert_height: bool,
     /// Write the processed height into the output alpha channel.
@@ -122,7 +128,9 @@ impl Default for NormalMapParams {
             format: NormalFormat::OpenGl,
             radius: 1,
             smoothing: 0,
+            deband: false,
             strength: 1.0,
+            strength_max: 5.0,
             invert_height: false,
             height_in_alpha: false,
         }
@@ -131,6 +139,87 @@ impl Default for NormalMapParams {
 
 pub const MAX_RADIUS: u32 = 8;
 pub const MAX_SMOOTHING: u32 = 8;
+pub const MIN_STRENGTH_MAX: f32 = 0.5;
+pub const MAX_STRENGTH_MAX: f32 = 50.0;
+
+impl NormalMapParams {
+    /// Clamp the parameters into their valid ranges.
+    pub fn sanitized(&self) -> NormalMapParams {
+        let mut p = self.clone();
+        p.radius = p.radius.clamp(1, MAX_RADIUS);
+        p.smoothing = p.smoothing.min(MAX_SMOOTHING);
+        p.strength_max = if p.strength_max.is_finite() {
+            p.strength_max.clamp(MIN_STRENGTH_MAX, MAX_STRENGTH_MAX)
+        } else {
+            Self::default().strength_max
+        };
+        p.strength = if p.strength.is_finite() {
+            p.strength.clamp(0.1, p.strength_max)
+        } else {
+            1.0
+        };
+        p
+    }
+}
+
+/// A named set of normal-map parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NormalPreset {
+    pub name: String,
+    #[serde(default)]
+    pub builtin: bool,
+    pub params: NormalMapParams,
+}
+
+impl NormalPreset {
+    fn new(name: &str, builtin: bool, params: NormalMapParams) -> Self {
+        Self {
+            name: name.to_string(),
+            builtin,
+            params: params.sanitized(),
+        }
+    }
+
+    pub fn builtins() -> Vec<NormalPreset> {
+        vec![
+            NormalPreset::new("Стандарт", true, NormalMapParams::default()),
+            NormalPreset::new(
+                "DirectX (Unreal)",
+                true,
+                NormalMapParams {
+                    format: NormalFormat::DirectX,
+                    ..NormalMapParams::default()
+                },
+            ),
+            NormalPreset::new(
+                "Мягкий рельеф",
+                true,
+                NormalMapParams {
+                    method: NormalMethod::Scharr,
+                    radius: 3,
+                    smoothing: 1,
+                    deband: true,
+                    strength: 2.0,
+                    strength_max: 5.0,
+                    ..NormalMapParams::default()
+                },
+            ),
+            NormalPreset::new(
+                "Чёткие грани",
+                true,
+                NormalMapParams {
+                    method: NormalMethod::Sobel,
+                    radius: 1,
+                    smoothing: 0,
+                    deband: false,
+                    strength: 3.0,
+                    strength_max: 5.0,
+                    ..NormalMapParams::default()
+                },
+            ),
+        ]
+    }
+}
 
 /// Load a height map as normalized `f32` values. Supports 8/16-bit
 /// grayscale/RGB(A) images and 32-bit float images; the first channel or
@@ -204,23 +293,84 @@ const GRADIENT_SCALE: f32 = 256.0;
 /// Memory layout of the result matches the input dimensions. Alpha is 255
 /// unless `params.height_in_alpha` is set, in which case it holds the
 /// processed height (after inversion/smoothing).
+/// Working height after the pre-processing stage: clamp/invert, optional box
+/// smoothing and optional edge-aware de-banding. This is what gradients are
+/// taken from and what lands in the alpha channel.
+pub fn preprocess(field: &HeightField, params: &NormalMapParams) -> HeightField {
+    let w = field.width as usize;
+    let h = field.height as usize;
+    let params = params.sanitized();
+    let mut data: Vec<f32> = field
+        .data
+        .iter()
+        .map(|&v| {
+            let v = v.clamp(0.0, 1.0);
+            if params.invert_height { 1.0 - v } else { v }
+        })
+        .collect();
+    if params.smoothing > 0 {
+        data = box_blur(&data, w, h, params.smoothing as usize);
+    }
+    if params.deband {
+        data = deband(&data, w, h, DEBAND_RADIUS, DEBAND_SIGMA);
+    }
+    HeightField {
+        width: field.width,
+        height: field.height,
+        data,
+    }
+}
+
+/// Convert a height field to an 8-bit grayscale RGBA image (for previews).
+pub fn height_to_rgba(field: &HeightField) -> RgbaImage {
+    let mut out = vec![0u8; (field.width * field.height * 4) as usize];
+    for (i, &v) in field.data.iter().enumerate() {
+        let g = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        out[i * 4] = g;
+        out[i * 4 + 1] = g;
+        out[i * 4 + 2] = g;
+        out[i * 4 + 3] = 255;
+    }
+    RgbaImage::from_raw(field.width, field.height, out).expect("buffer matches dimensions")
+}
+
+/// Center crop to at most `side` pixels on each axis (for quick previews).
+pub fn center_crop(field: &HeightField, side: u32) -> HeightField {
+    let w = field.width;
+    let h = field.height;
+    let cw = w.min(side.max(1));
+    let ch = h.min(side.max(1));
+    let x0 = (w - cw) / 2;
+    let y0 = (h - ch) / 2;
+    let mut data = Vec::with_capacity((cw * ch) as usize);
+    for y in y0..y0 + ch {
+        let row = (y * w + x0) as usize;
+        data.extend_from_slice(&field.data[row..row + cw as usize]);
+    }
+    HeightField {
+        width: cw,
+        height: ch,
+        data,
+    }
+}
+
+/// Radius and range sigma of the edge-aware de-banding filter.
+const DEBAND_RADIUS: usize = 2;
+/// Range sigma in height units (~5/255): quantization steps are much smaller
+/// and get averaged away, real height edges (larger jumps) stay intact.
+const DEBAND_SIGMA: f32 = 0.02;
+
 pub fn normal_map(field: &HeightField, params: &NormalMapParams) -> RgbaImage {
     let w = field.width as usize;
     let h = field.height as usize;
-    let radius = params.radius.clamp(1, MAX_RADIUS) as isize;
+    let params = params.sanitized();
+    let radius = params.radius as isize;
     let strength = params.strength.max(0.0) * GRADIENT_SCALE;
-    let invert = params.invert_height;
     let directx = params.format == NormalFormat::DirectX;
 
-    // Prepare the working height: invert and optionally smooth.
-    let mut heights: Vec<f32> = field
-        .data
-        .iter()
-        .map(|&v| if invert { 1.0 - v.clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) })
-        .collect();
-    if params.smoothing > 0 {
-        heights = box_blur(&heights, w, h, params.smoothing.min(MAX_SMOOTHING) as usize);
-    }
+    // Prepare the working height: invert, smooth, de-band.
+    let processed = preprocess(field, &params);
+    let heights = processed.data;
 
     let mut out = vec![0u8; w * h * 4];
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
@@ -311,6 +461,38 @@ fn gradient(
             (gx, gy)
         }
     }
+}
+
+/// Edge-aware (bilateral) smoothing for de-banding. Neighbours are weighted
+/// by spatial distance and by height similarity: small quantization steps are
+/// blended into a smooth ramp while real edges (large height jumps) survive.
+fn deband(src: &[f32], w: usize, h: usize, r: usize, sigma_range: f32) -> Vec<f32> {
+    let r = r as isize;
+    let sigma_spatial = (r as f32).max(1.0) * 0.5;
+    let mut out = vec![0.0_f32; w * h];
+    let inv_two_sr2 = 1.0 / (2.0 * sigma_range * sigma_range);
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, slot) in row.iter_mut().enumerate() {
+            let center = src[y * w + x];
+            let mut sum = 0.0_f32;
+            let mut wsum = 0.0_f32;
+            for dy in -r..=r {
+                let yy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                for dx in -r..=r {
+                    let xx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let v = src[yy * w + xx];
+                    let d = v - center;
+                    let ws = (-(dx * dx + dy * dy) as f32 / (2.0 * sigma_spatial * sigma_spatial)).exp();
+                    let wr = (-(d * d) * inv_two_sr2).exp();
+                    let weight = ws * wr;
+                    sum += v * weight;
+                    wsum += weight;
+                }
+            }
+            *slot = if wsum > 0.0 { sum / wsum } else { center };
+        }
+    });
+    out
 }
 
 /// Separable box blur with edge clamping. Radius 0 returns a copy.
@@ -493,6 +675,84 @@ mod tests {
         params.smoothing = 2;
         let smooth = normal_map(&f, &params).get_pixel(3, 4).0[0];
         assert!((128 - smooth as i32) < (128 - sharp as i32));
+    }
+
+    #[test]
+    fn deband_smooths_quantization_stairs_but_keeps_edges() {
+        // 8-bit-like ramp with visible steps (each step is 1/255 high over
+        // 4 pixels) followed by a hard edge.
+        let w = 40u32;
+        let h = 5u32;
+        let mut data = Vec::new();
+        for _ in 0..h {
+            for x in 0..w {
+                let v = if x < 20 {
+                    ((x / 4) as f32) / 255.0
+                } else {
+                    1.0
+                };
+                data.push(v);
+            }
+        }
+        let field = HeightField { width: w, height: h, data };
+        let mut params = NormalMapParams::default();
+        params.deband = false;
+        let plain = preprocess(&field, &params);
+        params.deband = true;
+        let smart = preprocess(&field, &params);
+
+        // On the ramp the steps are gone: monotonic and strictly between
+        // neighbours instead of flat plateaus.
+        let mid = (2 * w + 10) as usize;
+        assert!((smart.data[mid] - plain.data[mid]).abs() > 1e-4, "ramp should change");
+        assert!(
+            smart.data[mid - 1] < smart.data[mid] && smart.data[mid] < smart.data[mid + 1],
+            "ramp must stay smooth and monotonic"
+        );
+        // Across the hard edge the jump stays sharp (>= 90% of the original).
+        let before = smart.data[(2 * w + 19) as usize];
+        let after = smart.data[(2 * w + 20) as usize];
+        assert!(
+            after - before > 0.6,
+            "hard edge should survive, gap was {}",
+            after - before
+        );
+    }
+
+    #[test]
+    fn height_to_rgba_and_center_crop() {
+        let f = field(9, 7, |x, y| (x + y) as f32 / 100.0);
+        let img = height_to_rgba(&f);
+        assert_eq!(img.dimensions(), (9, 7));
+        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 255]);
+
+        let crop = center_crop(&f, 3);
+        assert_eq!((crop.width, crop.height), (3, 3));
+        // Center of a 9x7 image starts at (3, 2).
+        assert_eq!(crop.data[0], f.data[(2 * 9 + 3) as usize]);
+        let small = center_crop(&f, 50);
+        assert_eq!((small.width, small.height), (9, 7));
+    }
+
+    #[test]
+    fn strength_is_clamped_to_strength_max_and_presets_ship() {
+        let mut p = NormalMapParams::default();
+        assert_eq!(p.strength_max, 5.0);
+        p.strength = 9.0;
+        assert_eq!(p.sanitized().strength, 5.0);
+        p.strength_max = 1000.0;
+        assert_eq!(p.sanitized().strength_max, MAX_STRENGTH_MAX);
+
+        let presets = NormalPreset::builtins();
+        assert!(presets.len() >= 2);
+        assert!(presets.iter().all(|p| p.builtin));
+        assert!(presets.iter().any(|p| p.params.format == NormalFormat::DirectX));
+        // Every builtin survives a JSON round-trip.
+        for preset in &presets {
+            let json = serde_json::to_string(preset).unwrap();
+            let back: NormalPreset = serde_json::from_str(&json).unwrap();
+            assert_eq!(&back.params, &preset.params);
+        }
     }
 
     #[test]

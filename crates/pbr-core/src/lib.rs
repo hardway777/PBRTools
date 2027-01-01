@@ -19,8 +19,8 @@ pub use preset::{
     ChannelLayout, ChannelMapping, ChannelSource, Extraction, OutputFormat, OutputSettings, Preset,
 };
 pub use normal_map::{
-    HeightField, MAX_RADIUS, MAX_SMOOTHING, NormalFormat, NormalMapParams, NormalMethod, load_height,
-    normal_map,
+    HeightField, MAX_RADIUS, MAX_SMOOTHING, NormalFormat, NormalMapParams, NormalMethod,
+    NormalPreset, center_crop, height_to_rgba, load_height, normal_map, preprocess,
 };
 pub use recognize::{RecognitionResult, RecognitionRule, Recognizer, RuleSet, RuleSetError};
 pub use role::SemanticRole;

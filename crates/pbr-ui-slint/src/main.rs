@@ -6,12 +6,12 @@
 
 slint::include_modules!();
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use pbr_app::{AppState, render_normal_map};
+use pbr_app::{AppState, NormalPreview, render_crop_preview, render_normal_map};
 use pbr_core::{
     ChannelSource, Extraction, MAX_RADIUS, MAX_SMOOTHING, NormalFormat, NormalMethod,
     SemanticRole,
@@ -135,6 +135,65 @@ fn thumbnail(cache: &mut HashMap<PathBuf, Image>, path: &Path) -> Image {
     bytes
 }
 
+/// Downscale an RGBA8 buffer to a fit-in `max`×`max` image for the viewer.
+fn viewer_image(pixels: Vec<u8>, width: u32, height: u32) -> Image {
+    let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
+    Image::from_rgba8(buf)
+}
+
+/// Diagonal split thumbnail: the upper-left triangle is the height map, the
+/// lower-right one is the generated normal map, separated by a thin line.
+fn split_thumbnail(
+    a: &(u32, u32, Vec<u8>),
+    b: &(u32, u32, Vec<u8>),
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (aw, ah, ap) = a;
+    let (bw, bh, bp) = b;
+    let w = (*aw).min(*bw);
+    let h = (*ah).min(*bh);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if ap.len() < (aw * ah * 4) as usize || bp.len() < (bw * bh * 4) as usize {
+        return None;
+    }
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let wf = (w - 1).max(1) as f32;
+    let hf = (h - 1).max(1) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let d = x as f32 / wf + y as f32 / hf;
+            let o = ((y * w + x) * 4) as usize;
+            if (d - 1.0).abs() < 0.035 {
+                out[o..o + 4].copy_from_slice(&[255, 184, 115, 255]);
+            } else if d < 1.0 {
+                let ia = ((y * *aw + x) * 4) as usize;
+                out[o..o + 4].copy_from_slice(&ap[ia..ia + 4]);
+            } else {
+                let ib = ((y * *bw + x) * 4) as usize;
+                out[o..o + 4].copy_from_slice(&bp[ib..ib + 4]);
+            }
+        }
+    }
+    Some((w, h, out))
+}
+
+/// State of the image viewer overlay.
+#[derive(Default)]
+struct ViewerState {
+    open: bool,
+    title: String,
+    modes: Vec<String>,
+    active: usize,
+    /// Files whose 1024px previews are requested for the viewer tabs.
+    keys: Vec<PathBuf>,
+    images: Vec<Option<Image>>,
+    /// Text shown while the active tab has no image yet.
+    empty_text: String,
+    /// Bumped on every open; stale preview results are ignored.
+    generation: u64,
+}
+
 enum NmEvent {
     /// A worker started processing the file at this index.
     Start(usize),
@@ -159,6 +218,9 @@ struct ViewState {
     nm_done: usize,
     nm_failed: usize,
     nm_last_result: Option<PathBuf>,
+    /// Which preset index the preset-name field currently mirrors.
+    nm_preset_name_shown: Cell<Option<usize>>,
+    viewer: ViewerState,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -247,6 +309,38 @@ fn main() -> Result<(), slint::PlatformError> {
         Rc::new(RefCell::new(HashMap::new()));
     let nm_requested: Rc<RefCell<std::collections::HashSet<PathBuf>>> =
         Rc::new(RefCell::new(Default::default()));
+    // Decoded 160px thumbnails (raw pixels), used to compose diagonal splits.
+    let nm_raw: Rc<RefCell<HashMap<PathBuf, (u32, u32, Vec<u8>)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    // Composed split thumbnails keyed by the height-map path.
+    let nm_split: Rc<RefCell<HashMap<PathBuf, Image>>> = Rc::new(RefCell::new(HashMap::new()));
+    // Last list models pushed to the UI. Replacing a combo's model makes the
+    // widget reset its `current-index`, so only push when the names change.
+    let shown_presets: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let shown_nm_presets: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    // Full-size (≤1024px) previews for the viewer overlay.
+    let (pv_req_tx, pv_req_rx) = std::sync::mpsc::channel::<PathBuf>();
+    let (pv_res_tx, pv_res_rx) =
+        std::sync::mpsc::channel::<(PathBuf, Option<(u32, u32, Vec<u8>)>)>();
+    std::thread::spawn(move || {
+        while let Ok(path) = pv_req_rx.recv() {
+            let decoded = pbr_core::load_rgba(&path).ok().and_then(|img| {
+                let small = image::DynamicImage::ImageRgba8(img)
+                    .thumbnail(1024, 1024)
+                    .to_rgba8();
+                let (w, h) = small.dimensions();
+                (w * h > 0).then(|| (w, h, small.into_raw()))
+            });
+            if pv_res_tx.send((path, decoded)).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Crop previews (source / processed / normal) for the preview button.
+    let (crop_res_tx, crop_res_rx) =
+        std::sync::mpsc::channel::<(u64, Result<NormalPreview, String>)>();
 
     let refresh: Rc<dyn Fn()> = Rc::new({
         let ui_weak = ui.as_weak();
@@ -255,6 +349,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let thumbs = thumbs.clone();
         let nm_thumbs = nm_thumbs.clone();
         let nm_requested = nm_requested.clone();
+        let nm_raw = nm_raw.clone();
+        let nm_split = nm_split.clone();
+        let shown_presets = shown_presets.clone();
+        let shown_nm_presets = shown_nm_presets.clone();
         let thumb_req_tx = thumb_req_tx.clone();
         move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -287,12 +385,19 @@ fn main() -> Result<(), slint::PlatformError> {
             ));
 
             // ---- presets ----
-            let presets: Vec<SharedString> = state
-                .presets
-                .iter()
-                .map(|p| SharedString::from(p.name.as_str()))
-                .collect();
-            ui.set_presets(ModelRc::from(presets.as_slice()));
+            let preset_names: Vec<String> =
+                state.presets.iter().map(|p| p.name.clone()).collect();
+            {
+                let mut shown = shown_presets.borrow_mut();
+                if *shown != preset_names {
+                    *shown = preset_names.clone();
+                    let presets: Vec<SharedString> = shown
+                        .iter()
+                        .map(|n| SharedString::from(n.as_str()))
+                        .collect();
+                    ui.set_presets(ModelRc::from(presets.as_slice()));
+                }
+            }
             ui.set_current_preset(state.active_preset as i32);
             if let Some(preset) = state.active_preset() {
                 ui.set_preset_description(preset.description.as_str().into());
@@ -433,8 +538,56 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_nm_smooth_index(params.smoothing.min(MAX_SMOOTHING) as i32);
             ui.set_nm_strength(params.strength);
             ui.set_nm_strength_label(format!("{:.1}", params.strength).into());
+            ui.set_nm_strength_max(params.strength_max);
+            // The limit field is edited by the user, so only overwrite its text
+            // when the field is not focused and the text no longer represents
+            // the stored value (e.g. after loading another preset).
+            {
+                let canonical = format!("{:.1}", params.strength_max);
+                let current = ui.get_nm_strength_max_label();
+                let trimmed = current.trim().replace(',', ".");
+                let same = trimmed
+                    .parse::<f32>()
+                    .map(|v| (v - params.strength_max).abs() < 1e-4)
+                    .unwrap_or(false);
+                // While the field is focused the user may be in the middle of
+                // typing; the value is committed on Enter or focus loss.
+                if !ui.get_nm_max_edit_focused() && !same {
+                    ui.set_nm_strength_max_label(canonical.into());
+                }
+            }
             ui.set_nm_invert_height(params.invert_height);
             ui.set_nm_height_in_alpha(params.height_in_alpha);
+            ui.set_nm_deband(params.deband);
+
+            // Normal-map presets.
+            let nm_names: Vec<String> = state
+                .normal_presets
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            {
+                let mut shown = shown_nm_presets.borrow_mut();
+                if *shown != nm_names {
+                    *shown = nm_names.clone();
+                    let items: Vec<SharedString> = shown
+                        .iter()
+                        .map(|n| SharedString::from(n.as_str()))
+                        .collect();
+                    ui.set_nm_presets(ModelRc::from(items.as_slice()));
+                }
+            }
+            let pidx = state
+                .active_normal_preset
+                .min(state.normal_presets.len().saturating_sub(1));
+            ui.set_nm_preset_index(pidx as i32);
+            if let Some(p) = state.normal_presets.get(pidx) {
+                ui.set_nm_preset_builtin(p.builtin);
+                if view.nm_preset_name_shown.get() != Some(pidx) {
+                    ui.set_nm_preset_name(p.name.as_str().into());
+                    view.nm_preset_name_shown.set(Some(pidx));
+                }
+            }
 
             let count = state.height_maps.len();
             ui.set_nm_count(count as i32);
@@ -487,17 +640,46 @@ fn main() -> Result<(), slint::PlatformError> {
                     .and_then(|n| n.to_str())
                     .unwrap_or("height")
                     .to_string();
-                let cached = nm_thumbs.borrow().get(path).cloned();
-                let has_thumb = cached.is_some();
-                let thumb = cached.unwrap_or_default();
-                if !has_thumb && i >= vis_first && i <= vis_last {
-                    request_thumb(path, &nm_requested, &thumb_req_tx);
+                let state_code = view.nm_states.get(i).copied().unwrap_or(0);
+                let visible = i >= vis_first && i <= vis_last;
+                let mut thumb: Option<Image> = None;
+                if state_code == 2 {
+                    // Done: diagonal split of height map and normal map.
+                    if let Some(split) = nm_split.borrow().get(path).cloned() {
+                        thumb = Some(split);
+                    } else if let Some(normal_path) = state.normal_output_path_for(path) {
+                        let made = {
+                            let raw = nm_raw.borrow();
+                            match (raw.get(path), raw.get(&normal_path)) {
+                                (Some(a), Some(b)) => split_thumbnail(a, b),
+                                _ => None,
+                            }
+                        };
+                        if let Some((w, h, pixels)) = made {
+                            let img = Image::from_rgba8(
+                                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, w, h),
+                            );
+                            nm_split.borrow_mut().insert(path.clone(), img.clone());
+                            thumb = Some(img);
+                        } else if visible {
+                            request_thumb(path, &nm_requested, &thumb_req_tx);
+                            request_thumb(&normal_path, &nm_requested, &thumb_req_tx);
+                        }
+                    }
                 }
+                if thumb.is_none() {
+                    let cached = nm_thumbs.borrow().get(path).cloned();
+                    if cached.is_none() && visible {
+                        request_thumb(path, &nm_requested, &thumb_req_tx);
+                    }
+                    thumb = cached;
+                }
+                let has_thumb = thumb.is_some();
                 cards.push(HeightCard {
                     name: name.into(),
-                    thumb,
+                    thumb: thumb.unwrap_or_default(),
                     has_thumb,
-                    state: view.nm_states.get(i).copied().unwrap_or(0) as i32,
+                    state: state_code as i32,
                     status: view.nm_errors.get(i).cloned().unwrap_or_default().into(),
                 });
             }
@@ -530,6 +712,17 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_nm_running(view.nm_running);
             ui.set_nm_can_run(state.has_normal_input() && !view.nm_running);
             ui.set_nm_status(view.nm_status.as_str().into());
+
+            // ---- viewer overlay ----
+            let vw = &view.viewer;
+            ui.set_viewer_open(vw.open);
+            ui.set_viewer_title(vw.title.as_str().into());
+            ui.set_viewer_modes(string_model(&vw.modes));
+            ui.set_viewer_mode(vw.active as i32);
+            let active_img = vw.images.get(vw.active).cloned().flatten();
+            ui.set_viewer_has_image(active_img.is_some());
+            ui.set_viewer_image(active_img.unwrap_or_default());
+            ui.set_viewer_empty_text(vw.empty_text.as_str().into());
         }
     });
 
@@ -932,12 +1125,17 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         let save = save_settings_quiet.clone();
         let refresh = refresh.clone();
+        let nm_split = nm_split.clone();
         move |index: i32| {
             if view.borrow().nm_running {
                 return;
             }
             let index = index.max(0) as usize;
+            let removed = state.borrow().height_maps.get(index).cloned();
             state.borrow_mut().remove_height_map(index);
+            if let Some(path) = removed {
+                nm_split.borrow_mut().remove(&path);
+            }
             let n = state.borrow().height_maps.len();
             {
                 let mut v = view.borrow_mut();
@@ -1078,8 +1276,244 @@ fn main() -> Result<(), slint::PlatformError> {
         let save = save_settings_quiet.clone();
         let refresh = refresh.clone();
         move |value: f32| {
-            state.borrow_mut().normal_params.strength = value.clamp(0.1, 10.0);
+            let max = state.borrow().normal_params.strength_max;
+            state.borrow_mut().normal_params.strength = value.clamp(0.1, max);
             save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_strength_max({
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |text: SharedString| {
+            // The value is committed on Enter or when the field loses focus.
+            let parsed = text.trim().replace(',', ".").parse::<f32>();
+            if let Ok(value) = parsed {
+                if value.is_finite() {
+                    state.borrow_mut().set_normal_strength_max(value);
+                    let after = state.borrow().normal_params.strength_max;
+                    // Out-of-range input was clamped: show the real limit.
+                    if (after - value).abs() > 1e-4 {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_nm_strength_max_label(format!("{after:.1}").into());
+                        }
+                    }
+                    save();
+                    refresh();
+                }
+            }
+        }
+    });
+
+    ui.on_set_nm_deband({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |checked: bool| {
+            state.borrow_mut().normal_params.deband = checked;
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_select_nm_preset({
+        let state = state.clone();
+        let refresh = refresh.clone();
+        move |value: SharedString| {
+            let index = state
+                .borrow()
+                .normal_presets
+                .iter()
+                .position(|p| p.name == value.as_str());
+            if let Some(index) = index {
+                let _ = state.borrow_mut().select_normal_preset(index);
+            }
+            refresh();
+        }
+    });
+
+    ui.on_save_nm_preset({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |name: SharedString| {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let res = state.borrow_mut().save_normal_preset(&name);
+            view.borrow_mut().nm_status = match res {
+                Ok(_) => {
+                    save();
+                    format!("Пресет «{name}» сохранён")
+                }
+                Err(e) => format!("Ошибка: {e}"),
+            };
+            refresh();
+        }
+    });
+
+    ui.on_rename_nm_preset({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |name: SharedString| {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let res = state.borrow_mut().rename_normal_preset(&name);
+            view.borrow_mut().nm_status = match res {
+                Ok(()) => {
+                    save();
+                    format!("Пресет переименован в «{name}»")
+                }
+                Err(e) => format!("Ошибка: {e}"),
+            };
+            refresh();
+        }
+    });
+
+    ui.on_delete_nm_preset({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move || {
+            let active = state.borrow().active_normal_preset;
+            let res = state.borrow_mut().remove_normal_preset(active);
+            view.borrow_mut().nm_status = match res {
+                Ok(true) => {
+                    save();
+                    "Пресет удалён".to_string()
+                }
+                Ok(false) => "Встроенный пресет удалить нельзя".to_string(),
+                Err(e) => format!("Ошибка: {e}"),
+            };
+            refresh();
+        }
+    });
+
+    ui.on_open_height({
+        let view = view.clone();
+        let state = state.clone();
+        let refresh = refresh.clone();
+        let pv_req_tx = pv_req_tx.clone();
+        move |idx: i32| {
+            let idx = idx.max(0) as usize;
+            if view.borrow().nm_states.get(idx).copied().unwrap_or(0) != 2 {
+                return;
+            }
+            let pair = {
+                let st = state.borrow();
+                st.height_maps.get(idx).and_then(|h| {
+                    st.normal_output_path_for(h)
+                        .map(|n| (h.clone(), n))
+                })
+            };
+            let Some((height, normal)) = pair else {
+                return;
+            };
+            let name = height
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("height")
+                .to_string();
+            {
+                let mut v = view.borrow_mut();
+                let generation = v.viewer.generation + 1;
+                v.viewer = ViewerState {
+                    open: true,
+                    title: format!("{name} — карта нормалей"),
+                    modes: vec!["Исходник".to_string(), "Результат".to_string()],
+                    active: 1,
+                    keys: vec![height.clone(), normal.clone()],
+                    images: vec![None, None],
+                    empty_text: "Загрузка…".to_string(),
+                    generation,
+                };
+            }
+            let _ = pv_req_tx.send(height);
+            let _ = pv_req_tx.send(normal);
+            refresh();
+        }
+    });
+
+    ui.on_open_preview({
+        let view = view.clone();
+        let state = state.clone();
+        let refresh = refresh.clone();
+        let crop_res_tx = crop_res_tx.clone();
+        move || {
+            let first = {
+                let st = state.borrow();
+                st.height_maps
+                    .first()
+                    .map(|p| (p.clone(), st.normal_params.clone()))
+            };
+            let Some((path, params)) = first else {
+                view.borrow_mut().nm_status = "Сначала добавьте карты высоты".to_string();
+                refresh();
+                return;
+            };
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("height")
+                .to_string();
+            let generation = {
+                let mut v = view.borrow_mut();
+                let generation = v.viewer.generation + 1;
+                v.viewer = ViewerState {
+                    open: true,
+                    title: format!("{name} — предпросмотр"),
+                    modes: vec![
+                        "Исходник".to_string(),
+                        "После обработки".to_string(),
+                        "Карта нормалей".to_string(),
+                    ],
+                    active: 2,
+                    keys: Vec::new(),
+                    images: vec![None, None, None],
+                    empty_text: "Готовится предпросмотр…".to_string(),
+                    generation,
+                };
+                generation
+            };
+            refresh();
+            let tx = crop_res_tx.clone();
+            std::thread::spawn(move || {
+                let res = render_crop_preview(&path, &params, 512).map_err(|e| e.to_string());
+                let _ = tx.send((generation, res));
+            });
+        }
+    });
+
+    ui.on_set_viewer_mode({
+        let view = view.clone();
+        let refresh = refresh.clone();
+        move |mode: i32| {
+            {
+                let mut v = view.borrow_mut();
+                let n = v.viewer.modes.len();
+                if n > 0 {
+                    v.viewer.active = (mode.max(0) as usize).min(n - 1);
+                }
+            }
+            refresh();
+        }
+    });
+
+    ui.on_close_viewer({
+        let view = view.clone();
+        let refresh = refresh.clone();
+        move || {
+            view.borrow_mut().viewer.open = false;
             refresh();
         }
     });
@@ -1110,6 +1544,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let view = view.clone();
         let state = state.clone();
         let refresh = refresh.clone();
+        let nm_thumbs = nm_thumbs.clone();
+        let nm_raw = nm_raw.clone();
+        let nm_requested = nm_requested.clone();
+        let nm_split = nm_split.clone();
         move || {
             if view.borrow().nm_running {
                 return;
@@ -1129,6 +1567,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 view.borrow_mut().nm_status = "Сначала добавьте карты высоты".into();
                 refresh();
                 return;
+            }
+            {
+                // Fresh results invalidate the cached result thumbs and splits.
+                let mut thumbs = nm_thumbs.borrow_mut();
+                let mut raw = nm_raw.borrow_mut();
+                let mut req = nm_requested.borrow_mut();
+                let mut split = nm_split.borrow_mut();
+                for (_, height, out, _) in &jobs {
+                    thumbs.remove(out);
+                    raw.remove(out);
+                    req.remove(out);
+                    req.remove(height);
+                    split.remove(height);
+                }
             }
             let total = jobs.len();
             let (tx, rx) = std::sync::mpsc::channel::<NmEvent>();
@@ -1166,20 +1618,69 @@ fn main() -> Result<(), slint::PlatformError> {
         let refresh = refresh.clone();
         let nm_thumbs = nm_thumbs.clone();
         let nm_requested = nm_requested.clone();
+        let nm_raw = nm_raw.clone();
+        let state_poll = state.clone();
         poll_timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(60),
             move || {
                 let mut dirty = false;
 
-                // Thumbnails decoded by the background thread.
+                // Thumbnails decoded by the background thread. A failed
+                // decode stays in `nm_requested` so it is not retried forever.
                 while let Ok((path, decoded)) = thumb_res_rx.try_recv() {
-                    nm_requested.borrow_mut().remove(&path);
                     if let Some((w, h, pixels)) = decoded {
+                        nm_requested.borrow_mut().remove(&path);
                         let buf =
                             SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, w, h);
-                        nm_thumbs.borrow_mut().insert(path, Image::from_rgba8(buf));
+                        nm_thumbs.borrow_mut().insert(path.clone(), Image::from_rgba8(buf));
+                        nm_raw
+                            .borrow_mut()
+                            .insert(path.clone(), (w, h, pixels.clone()));
                         dirty = true;
+                    }
+                }
+
+                // Viewer previews (source / result images at up to 1024px).
+                while let Ok((path, decoded)) = pv_res_rx.try_recv() {
+                    let Some((w, h, pixels)) = decoded else {
+                        continue;
+                    };
+                    let img = viewer_image(pixels, w, h);
+                    let mut v = view.borrow_mut();
+                    if v.viewer.open {
+                        if let Some(pos) = v.viewer.keys.iter().position(|k| *k == path) {
+                            if v.viewer.images.get(pos).map(|o| o.is_none()).unwrap_or(false) {
+                                v.viewer.images[pos] = Some(img);
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+
+                // Crop preview result for the preview button.
+                while let Ok((generation, res)) = crop_res_rx.try_recv() {
+                    let mut v = view.borrow_mut();
+                    if !v.viewer.open || v.viewer.generation != generation {
+                        continue;
+                    }
+                    match res {
+                        Ok(p) => {
+                            let w = p.width;
+                            let h = p.height;
+                            if w > 0 && h > 0 {
+                                v.viewer.images = vec![
+                                    Some(viewer_image(p.source, w, h)),
+                                    Some(viewer_image(p.processed, w, h)),
+                                    Some(viewer_image(p.normal, w, h)),
+                                ];
+                            }
+                            dirty = true;
+                        }
+                        Err(e) => {
+                            v.viewer.empty_text = format!("Ошибка: {e}");
+                            dirty = true;
+                        }
                     }
                 }
 
@@ -1202,6 +1703,11 @@ fn main() -> Result<(), slint::PlatformError> {
                                 Ok(NmEvent::Done(i, res)) => {
                                     match res {
                                         Ok(path) => {
+                                            // Fresh result: drop the cached split so
+                                            // the card recomposes with the new file.
+                                            if let Some(height) = state_poll.borrow().height_maps.get(i) {
+                                                nm_split.borrow_mut().remove(height);
+                                            }
                                             if let Some(s) = v.nm_states.get_mut(i) {
                                                 *s = 2;
                                             }

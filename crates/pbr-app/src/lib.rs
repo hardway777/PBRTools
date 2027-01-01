@@ -16,9 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use pbr_core::{
-    ChannelSource, Extraction, NormalMapParams, OutputFormat, PackError, Plane, Preset,
-    RecognitionResult, Recognizer, RuleSet, SemanticRole, combine_planes, load_height, load_rgba,
-    normal_map, save_plane, save_rgba,
+    ChannelSource, Extraction, NormalMapParams, NormalPreset, OutputFormat, PackError,
+    Plane, Preset, RecognitionResult, Recognizer, RuleSet, SemanticRole, center_crop,
+    combine_planes, height_to_rgba, load_height, load_rgba, normal_map, preprocess, save_plane,
+    save_rgba,
 };
 
 pub const CHANNEL_COUNT: usize = 4;
@@ -128,6 +129,38 @@ pub struct AutoAssignResult {
     pub unplaced: Vec<PathBuf>,
 }
 
+/// Result of a quick crop preview: source height, processed height and the
+/// resulting normal map, all as RGBA8 buffers of the same size with the same
+/// crop dimensions.
+#[derive(Debug, Clone)]
+pub struct NormalPreview {
+    pub width: u32,
+    pub height: u32,
+    pub source: Vec<u8>,
+    pub processed: Vec<u8>,
+    pub normal: Vec<u8>,
+}
+
+/// Generate a quick preview from the center crop (`side` × `side` at most) of
+/// a height map: the raw crop, the crop after pre-processing and its normal map.
+pub fn render_crop_preview(
+    height_path: &Path,
+    params: &NormalMapParams,
+    side: u32,
+) -> Result<NormalPreview, AppError> {
+    let field = load_height(height_path)?;
+    let crop = center_crop(&field, side.max(1));
+    let processed = preprocess(&crop, params);
+    let normal = normal_map(&crop, params);
+    Ok(NormalPreview {
+        width: crop.width,
+        height: crop.height,
+        source: height_to_rgba(&crop).into_raw(),
+        processed: height_to_rgba(&processed).into_raw(),
+        normal: normal.into_raw(),
+    })
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct PersistedState {
     #[serde(default)]
@@ -140,6 +173,8 @@ struct PersistedState {
     height_maps: Vec<PathBuf>,
     #[serde(default)]
     normal_params: NormalMapParams,
+    #[serde(default)]
+    active_normal_preset: usize,
 }
 
 /// Render a normal map from a height-map file and save it as PNG.
@@ -221,6 +256,10 @@ pub struct AppState {
     pub height_maps: Vec<PathBuf>,
     /// Parameters of the normal-map operation.
     pub normal_params: NormalMapParams,
+    /// Normal-map presets: builtins first, then custom ones.
+    pub normal_presets: Vec<NormalPreset>,
+    /// Index of the selected normal-map preset.
+    pub active_normal_preset: usize,
 }
 
 impl AppState {
@@ -236,7 +275,90 @@ impl AppState {
             output_dir: None,
             height_maps: Vec::new(),
             normal_params: NormalMapParams::default(),
+            normal_presets: NormalPreset::builtins(),
+            active_normal_preset: 0,
         }
+    }
+
+    /// Select a normal-map preset and load its parameters.
+    pub fn select_normal_preset(&mut self, index: usize) -> Result<(), AppError> {
+        let Some(preset) = self.normal_presets.get(index) else {
+            return Err(AppError::BadPreset(index));
+        };
+        self.active_normal_preset = index;
+        self.normal_params = preset.params.sanitized();
+        Ok(())
+    }
+
+    /// Save the current normal-map parameters as a custom preset. An existing
+    /// custom preset with the same name is updated. Returns the preset index.
+    pub fn save_normal_preset(&mut self, name: &str) -> Result<usize, AppError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::Rules("имя пресета пустое".into()));
+        }
+        let params = self.normal_params.sanitized();
+        self.normal_params = params.clone();
+        if let Some(index) = self
+            .normal_presets
+            .iter()
+            .position(|p| !p.builtin && p.name.eq_ignore_ascii_case(name))
+        {
+            self.normal_presets[index].name = name.to_string();
+            self.normal_presets[index].params = params;
+            self.active_normal_preset = index;
+            return Ok(index);
+        }
+        self.normal_presets.push(NormalPreset {
+            name: name.to_string(),
+            builtin: false,
+            params,
+        });
+        self.active_normal_preset = self.normal_presets.len() - 1;
+        Ok(self.active_normal_preset)
+    }
+
+    /// Rename the selected custom preset (with the current parameters) to
+    /// `name`. Builtin presets cannot be renamed.
+    pub fn rename_normal_preset(&mut self, name: &str) -> Result<(), AppError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::Rules("имя пресета пустое".into()));
+        }
+        let index = self.active_normal_preset;
+        let Some(preset) = self.normal_presets.get(index) else {
+            return Err(AppError::BadPreset(index));
+        };
+        if preset.builtin {
+            return Err(AppError::Rules("встроенный пресет переименовать нельзя".into()));
+        }
+        self.normal_params = self.normal_params.sanitized();
+        self.normal_presets[index].name = name.to_string();
+        self.normal_presets[index].params = self.normal_params.clone();
+        Ok(())
+    }
+
+    /// Delete the selected custom preset. Returns `Ok(false)` for builtins.
+    pub fn remove_normal_preset(&mut self, index: usize) -> Result<bool, AppError> {
+        let Some(preset) = self.normal_presets.get(index) else {
+            return Err(AppError::BadPreset(index));
+        };
+        if preset.builtin {
+            return Ok(false);
+        }
+        self.normal_presets.remove(index);
+        // Fall back to the first builtin preset.
+        self.active_normal_preset = index.min(self.normal_presets.len() - 1);
+        let active = self.active_normal_preset;
+        self.select_normal_preset(active)?;
+        Ok(true)
+    }
+
+    /// Set the upper limit of the strength slider; the current strength is
+    /// clamped to it.
+    pub fn set_normal_strength_max(&mut self, value: f32) {
+        self.normal_params.strength_max = value;
+        self.normal_params = self.normal_params.sanitized();
     }
 
     /// Add height maps to the normal-map queue. Paths already present in the
@@ -845,11 +967,19 @@ impl AppState {
             serde_json::to_string_pretty(&self.rules)
                 .map_err(|e| AppError::Rules(e.to_string()))?,
         )?;
+        let custom_normal: Vec<&NormalPreset> =
+            self.normal_presets.iter().filter(|p| !p.builtin).collect();
+        std::fs::write(
+            dir.join("normal_presets.json"),
+            serde_json::to_string_pretty(&custom_normal)
+                .map_err(|e| AppError::Rules(e.to_string()))?,
+        )?;
         let state = PersistedState {
             output_dir: self.output_dir.clone(),
             height_map: None,
             height_maps: self.height_maps.clone(),
             normal_params: self.normal_params.clone(),
+            active_normal_preset: self.active_normal_preset,
         };
         std::fs::write(
             dir.join("state.json"),
@@ -879,6 +1009,19 @@ impl AppState {
                 .map_err(|e| AppError::Rules(format!("rules.json: {e}")))?;
             self.set_rules(rules)?;
         }
+        let normal_presets_path = dir.join("normal_presets.json");
+        if normal_presets_path.exists() {
+            if let Ok(data) = std::fs::read_to_string(&normal_presets_path) {
+                if let Ok(custom) = serde_json::from_str::<Vec<NormalPreset>>(&data) {
+                    self.normal_presets.retain(|p| p.builtin);
+                    for mut p in custom {
+                        p.builtin = false;
+                        p.params = p.params.sanitized();
+                        self.normal_presets.push(p);
+                    }
+                }
+            }
+        }
         let state_path = dir.join("state.json");
         if state_path.exists() {
             if let Ok(data) = std::fs::read_to_string(&state_path) {
@@ -894,12 +1037,10 @@ impl AppState {
                             self.height_maps.insert(0, single);
                         }
                     }
-                    self.normal_params = state.normal_params;
-                    self.normal_params.radius = self.normal_params.radius.clamp(1, pbr_core::MAX_RADIUS);
-                    self.normal_params.smoothing = self
-                        .normal_params
-                        .smoothing
-                        .min(pbr_core::MAX_SMOOTHING);
+                    self.normal_params = state.normal_params.sanitized();
+                    self.active_normal_preset = state
+                        .active_normal_preset
+                        .min(self.normal_presets.len().saturating_sub(1));
                 }
             }
         }
@@ -1216,6 +1357,81 @@ mod tests {
     }
 
     #[test]
+    fn normal_presets_crud_and_crop_preview() {
+        use pbr_core::NormalFormat;
+        let dir = temp_dir("npresets");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let builtins = AppState::new().normal_presets.len();
+        assert!(builtins >= 2);
+
+        let mut state = AppState::new();
+        let dx = state
+            .normal_presets
+            .iter()
+            .position(|p| p.name.contains("DirectX"))
+            .unwrap();
+        state.select_normal_preset(dx).unwrap();
+        assert_eq!(state.normal_params.format, NormalFormat::DirectX);
+
+        // Tweak and save as a custom preset (strength limit is part of it).
+        state.normal_params.radius = 3;
+        state.normal_params.deband = true;
+        state.set_normal_strength_max(8.0);
+        state.normal_params.strength = 6.0;
+        let idx = state.save_normal_preset("Мой рок").unwrap();
+        assert_eq!(idx, builtins);
+        assert_eq!(state.normal_presets[idx].params.strength_max, 8.0);
+        assert_eq!(state.normal_presets[idx].params.strength, 6.0);
+        assert!(state.normal_presets[idx].params.deband);
+
+        // Strength is clamped when the limit is lowered.
+        state.set_normal_strength_max(2.0);
+        assert_eq!(state.normal_params.strength, 2.0);
+
+        // Builtins are protected; custom ones can be renamed and deleted.
+        assert!(!state.remove_normal_preset(0).unwrap());
+        state.rename_normal_preset("Мой рок 2").unwrap();
+        assert_eq!(state.normal_presets[idx].name, "Мой рок 2");
+        assert!(state.rename_normal_preset("").is_err());
+
+        state.save_settings(&dir).unwrap();
+        let mut other = AppState::new();
+        other.load_settings(&dir).unwrap();
+        assert_eq!(other.normal_presets.len(), builtins + 1);
+        assert_eq!(other.normal_presets[idx].name, "Мой рок 2");
+        assert_eq!(other.normal_presets[idx].params.strength_max, 2.0);
+        assert_eq!(other.active_normal_preset, idx);
+
+        assert!(state.remove_normal_preset(idx).unwrap());
+        assert_eq!(state.normal_presets.len(), builtins);
+
+        // Crop preview: source / processed / normal buffers of the crop size.
+        let height = dir.join("h.png");
+        save_plane(
+            &Plane {
+                width: 700,
+                height: 300,
+                data: (0..700 * 300).map(|i| (i % 251) as u8).collect(),
+            },
+            &height,
+            OutputFormat::Png,
+        )
+        .unwrap();
+        let params = NormalMapParams {
+            deband: true,
+            ..NormalMapParams::default()
+        };
+        let preview = render_crop_preview(&height, &params, 128).unwrap();
+        assert_eq!((preview.width, preview.height), (128, 128));
+        assert_eq!(preview.source.len(), 128 * 128 * 4);
+        assert_eq!(preview.processed.len(), 128 * 128 * 4);
+        assert_eq!(preview.normal.len(), 128 * 128 * 4);
+        // Normal map blue channel is dominant.
+        assert!(preview.normal[2] > 128);
+    }
+
+    #[test]
     fn normal_map_batch_dedupes_removes_and_persists() {
         let dir = temp_dir("normal");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1295,6 +1511,7 @@ mod tests {
             height_map: Some(a.clone()),
             height_maps: Vec::new(),
             normal_params: NormalMapParams::default(),
+            active_normal_preset: 0,
         };
         std::fs::write(
             dir.join("state.json"),
