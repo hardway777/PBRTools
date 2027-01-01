@@ -19,3 +19,6 @@ desktop.ini
 
 # Agent workspace / screenshots
 .zwork/
+
+# Release archives
+/dist/
