@@ -16,8 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use pbr_core::{
-    ChannelSource, Extraction, PackError, Plane, Preset, RecognitionResult, Recognizer, RuleSet,
-    SemanticRole, combine_planes, load_rgba, save_plane, save_rgba,
+    ChannelSource, Extraction, NormalMapParams, OutputFormat, PackError, Plane, Preset,
+    RecognitionResult, Recognizer, RuleSet, SemanticRole, combine_planes, load_height, load_rgba,
+    normal_map, save_plane, save_rgba,
 };
 
 pub const CHANNEL_COUNT: usize = 4;
@@ -38,6 +39,8 @@ pub enum AppError {
     Rules(String),
     #[error("invalid channel #{0}")]
     BadChannel(usize),
+    #[error("no height map selected")]
+    NoHeightMap,
 }
 
 /// A texture assigned to one output channel.
@@ -129,6 +132,29 @@ pub struct AutoAssignResult {
 struct PersistedState {
     #[serde(default)]
     output_dir: Option<PathBuf>,
+    #[serde(default)]
+    height_map: Option<PathBuf>,
+    #[serde(default)]
+    normal_params: NormalMapParams,
+}
+
+/// Render a normal map from a height-map file and save it as PNG.
+/// Free function so it can run on a worker thread without `AppState`.
+pub fn render_normal_map(
+    height_path: &Path,
+    params: &NormalMapParams,
+    output_path: &Path,
+) -> Result<PathBuf, AppError> {
+    let field = load_height(height_path)?;
+    let img = normal_map(&field, params);
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    // PNG keeps the result lossless (and the alpha channel intact).
+    save_rgba(&img, output_path, OutputFormat::Png)?;
+    Ok(output_path.to_path_buf())
 }
 
 fn inverse_role(role: SemanticRole) -> Option<SemanticRole> {
@@ -182,6 +208,10 @@ pub struct AppState {
     pub slots: [ChannelSlot; CHANNEL_COUNT],
     /// Custom output folder; `None` = folder of the first assigned texture.
     pub output_dir: Option<PathBuf>,
+    /// Height map for normal-map generation (separate from channel slots).
+    pub height_map: Option<PathBuf>,
+    /// Parameters of the normal-map operation.
+    pub normal_params: NormalMapParams,
 }
 
 impl AppState {
@@ -195,7 +225,46 @@ impl AppState {
             active_preset: 0,
             slots: std::array::from_fn(|_| ChannelSlot::default()),
             output_dir: None,
+            height_map: None,
+            normal_params: NormalMapParams::default(),
         }
+    }
+
+    /// Choose the height map used for normal-map generation.
+    pub fn set_height_map(&mut self, path: impl Into<PathBuf>) {
+        self.height_map = Some(path.into());
+    }
+
+    pub fn clear_height_map(&mut self) {
+        self.height_map = None;
+    }
+
+    /// Folder for the normal map: custom output folder or next to the height map.
+    pub fn normal_output_folder(&self) -> Option<PathBuf> {
+        self.output_dir.clone().or_else(|| {
+            self.height_map
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+        })
+    }
+
+    /// `<folder>/<height stem>_Normal.png`.
+    pub fn normal_output_path(&self) -> Option<PathBuf> {
+        let stem = self.height_map.as_deref().and_then(file_stem)?;
+        let dir = self.normal_output_folder()?;
+        Some(dir.join(format!("{stem}_Normal.png")))
+    }
+
+    pub fn has_normal_input(&self) -> bool {
+        self.height_map.is_some()
+    }
+
+    /// Generate the normal map from the selected height map and save it.
+    pub fn generate_normal_map(&self) -> Result<PathBuf, AppError> {
+        let height = self.height_map.clone().ok_or(AppError::NoHeightMap)?;
+        let out = self.normal_output_path().ok_or(AppError::NoHeightMap)?;
+        render_normal_map(&height, &self.normal_params, &out)
     }
 
     pub fn active_preset(&self) -> Option<&Preset> {
@@ -759,6 +828,8 @@ impl AppState {
         )?;
         let state = PersistedState {
             output_dir: self.output_dir.clone(),
+            height_map: self.height_map.clone(),
+            normal_params: self.normal_params.clone(),
         };
         std::fs::write(
             dir.join("state.json"),
@@ -793,6 +864,13 @@ impl AppState {
             if let Ok(data) = std::fs::read_to_string(&state_path) {
                 if let Ok(state) = serde_json::from_str::<PersistedState>(&data) {
                     self.output_dir = state.output_dir;
+                    self.height_map = state.height_map;
+                    self.normal_params = state.normal_params;
+                    self.normal_params.radius = self.normal_params.radius.clamp(1, pbr_core::MAX_RADIUS);
+                    self.normal_params.smoothing = self
+                        .normal_params
+                        .smoothing
+                        .min(pbr_core::MAX_SMOOTHING);
                 }
             }
         }
@@ -1104,5 +1182,54 @@ mod tests {
         assert!(other.presets.iter().any(|p| p.name == "My ORM"));
         assert!(!other.presets.iter().find(|p| p.name == "My ORM").unwrap().builtin);
         assert_eq!(other.output_dir, Some(dir.join("out")));
+        assert!(other.height_map.is_none());
+        assert_eq!(other.normal_params, NormalMapParams::default());
+    }
+
+    #[test]
+    fn normal_map_is_generated_next_to_height_and_persisted() {
+        let dir = temp_dir("normal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let height_path = dir.join("rock_Height.png");
+        // A ramp rising to the right must tilt the red channel below 128.
+        save_plane(
+            &Plane {
+                width: 5,
+                height: 1,
+                data: vec![0, 64, 128, 191, 255],
+            },
+            &height_path,
+            OutputFormat::Png,
+        )
+        .unwrap();
+
+        let mut state = AppState::new();
+        assert!(!state.has_normal_input());
+        assert!(matches!(state.generate_normal_map(), Err(AppError::NoHeightMap)));
+        state.set_height_map(&height_path);
+        assert_eq!(state.normal_output_path(), Some(dir.join("rock_Height_Normal.png")));
+        state.normal_params.height_in_alpha = true;
+
+        let out = state.generate_normal_map().unwrap();
+        assert_eq!(out, dir.join("rock_Height_Normal.png"));
+        let img = image::open(&out).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (5, 1));
+        let p = img.get_pixel(2, 0).0;
+        assert!(p[0] < 128, "red should tilt, got {}", p[0]);
+        assert!((p[3] as i32 - 128).abs() <= 1, "height 0.5 written into alpha, got {}", p[3]);
+
+        // Custom output folder redirects the normal map too.
+        state.set_output_dir(Some(dir.join("out")));
+        assert_eq!(
+            state.normal_output_path(),
+            Some(dir.join("out").join("rock_Height_Normal.png"))
+        );
+
+        let mut other = AppState::new();
+        state.save_settings(&dir).unwrap();
+        other.load_settings(&dir).unwrap();
+        assert_eq!(other.height_map, Some(height_path));
+        assert!(other.normal_params.height_in_alpha);
     }
 }

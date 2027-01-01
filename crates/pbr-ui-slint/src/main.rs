@@ -11,8 +11,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use pbr_app::AppState;
-use pbr_core::{ChannelSource, Extraction, SemanticRole};
+use pbr_app::{AppState, render_normal_map};
+use pbr_core::{
+    ChannelSource, Extraction, MAX_RADIUS, MAX_SMOOTHING, NormalFormat, NormalMethod,
+    SemanticRole,
+};
 use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString};
 
 const ROLE_LABELS: [&str; 10] = [
@@ -135,6 +138,39 @@ fn thumbnail(cache: &mut HashMap<PathBuf, Image>, path: &Path) -> Image {
 #[derive(Default)]
 struct ViewState {
     status: String,
+    nm_status: String,
+    nm_running: bool,
+    nm_result: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+}
+
+fn string_model(items: &[String]) -> ModelRc<SharedString> {
+    ModelRc::from(
+        items
+            .iter()
+            .map(|s| SharedString::from(s.as_str()))
+            .collect::<Vec<_>>()
+            .as_slice(),
+    )
+}
+
+fn method_labels() -> Vec<String> {
+    NormalMethod::ALL.iter().map(|m| m.name().to_string()).collect()
+}
+
+fn format_labels() -> Vec<String> {
+    NormalFormat::ALL.iter().map(|f| f.name().to_string()).collect()
+}
+
+fn radius_labels() -> Vec<String> {
+    (1..=MAX_RADIUS)
+        .map(|r| format!("{r} ({}×{})", 2 * r + 1, 2 * r + 1))
+        .collect()
+}
+
+fn smooth_labels() -> Vec<String> {
+    let mut v = vec!["Выкл".to_string()];
+    v.extend((1..=MAX_SMOOTHING).map(|r| r.to_string()));
+    v
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -304,6 +340,62 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_can_combine(ready && any_texture);
             ui.set_can_unpack(state.has_unpackable());
             ui.set_status(view.status.as_str().into());
+
+            // ---- normal-map operation ----
+            ui.set_nm_methods(string_model(&method_labels()));
+            ui.set_nm_formats(string_model(&format_labels()));
+            ui.set_nm_radii(string_model(&radius_labels()));
+            ui.set_nm_smooths(string_model(&smooth_labels()));
+            let params = &state.normal_params;
+            ui.set_nm_method_index(
+                NormalMethod::ALL
+                    .iter()
+                    .position(|m| *m == params.method)
+                    .unwrap_or(0) as i32,
+            );
+            ui.set_nm_format_index(
+                NormalFormat::ALL
+                    .iter()
+                    .position(|f| *f == params.format)
+                    .unwrap_or(0) as i32,
+            );
+            ui.set_nm_radius_index((params.radius.clamp(1, MAX_RADIUS) - 1) as i32);
+            ui.set_nm_smooth_index(params.smoothing.min(MAX_SMOOTHING) as i32);
+            ui.set_nm_strength(params.strength);
+            ui.set_nm_strength_label(format!("{:.1}", params.strength).into());
+            ui.set_nm_invert_height(params.invert_height);
+            ui.set_nm_height_in_alpha(params.height_in_alpha);
+            if let Some(path) = state.height_map.as_deref() {
+                let thumb = thumbnail(&mut cache, path);
+                ui.set_nm_thumb(thumb);
+                ui.set_nm_has_height(true);
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("height")
+                    .to_string();
+                ui.set_nm_file_name(name.into());
+                let info = match image::image_dimensions(path) {
+                    Ok((w, h)) => format!("{w}×{h} px"),
+                    Err(e) => format!("не удалось прочитать: {e}"),
+                };
+                ui.set_nm_file_info(info.into());
+            } else {
+                ui.set_nm_thumb(Image::default());
+                ui.set_nm_has_height(false);
+                ui.set_nm_file_name("Карта высоты не выбрана".into());
+                ui.set_nm_file_info("".into());
+            }
+            ui.set_nm_output_path(
+                state
+                    .normal_output_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            ui.set_nm_running(view.nm_running);
+            ui.set_nm_can_run(state.has_normal_input() && !view.nm_running);
+            ui.set_nm_status(view.nm_status.as_str().into());
         }
     });
 
@@ -632,6 +724,224 @@ fn main() -> Result<(), slint::PlatformError> {
             refresh();
         }
     });
+
+    // ---- normal-map operation callbacks ----
+
+    let label_index = |items: &[String], value: &str| -> Option<usize> {
+        items.iter().position(|s| s == value)
+    };
+
+    ui.on_choose_height_map({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move || {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Карта высоты", &IMAGE_EXTENSIONS)
+                .pick_file()
+            {
+                state.borrow_mut().set_height_map(path);
+                save();
+                view.borrow_mut().nm_status.clear();
+                refresh();
+            }
+        }
+    });
+
+    ui.on_clear_height_map({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move || {
+            state.borrow_mut().clear_height_map();
+            save();
+            view.borrow_mut().nm_status.clear();
+            refresh();
+        }
+    });
+
+    ui.on_drop_height({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |data: slint::DataTransfer| -> bool {
+            let paths = paths_from_transfer(&data);
+            if let Some(path) = paths.first() {
+                state.borrow_mut().set_height_map(path.clone());
+                save();
+                view.borrow_mut().nm_status.clear();
+            }
+            refresh();
+            true
+        }
+    });
+
+    ui.on_set_nm_method({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |value: SharedString| {
+            let labels = method_labels();
+            if let Some(i) = label_index(&labels, value.as_str()) {
+                state.borrow_mut().normal_params.method = NormalMethod::ALL[i];
+            }
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_format({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |value: SharedString| {
+            let labels = format_labels();
+            if let Some(i) = label_index(&labels, value.as_str()) {
+                state.borrow_mut().normal_params.format = NormalFormat::ALL[i];
+            }
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_radius({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |value: SharedString| {
+            let labels = radius_labels();
+            if let Some(i) = label_index(&labels, value.as_str()) {
+                state.borrow_mut().normal_params.radius = i as u32 + 1;
+            }
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_smooth({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |value: SharedString| {
+            let labels = smooth_labels();
+            if let Some(i) = label_index(&labels, value.as_str()) {
+                state.borrow_mut().normal_params.smoothing = i as u32;
+            }
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_strength({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |value: f32| {
+            state.borrow_mut().normal_params.strength = value.clamp(0.1, 10.0);
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_invert_height({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |checked: bool| {
+            state.borrow_mut().normal_params.invert_height = checked;
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_set_nm_height_in_alpha({
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move |checked: bool| {
+            state.borrow_mut().normal_params.height_in_alpha = checked;
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_generate_normal_map({
+        let view = view.clone();
+        let state = state.clone();
+        let refresh = refresh.clone();
+        move || {
+            if view.borrow().nm_running {
+                return;
+            }
+            let (height, out, params) = {
+                let st = state.borrow();
+                (
+                    st.height_map.clone(),
+                    st.normal_output_path(),
+                    st.normal_params.clone(),
+                )
+            };
+            let (Some(height), Some(out)) = (height, out) else {
+                view.borrow_mut().nm_status = "Сначала выберите карту высоты".into();
+                refresh();
+                return;
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res: Result<PathBuf, String> =
+                    render_normal_map(&height, &params, &out).map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            {
+                let mut v = view.borrow_mut();
+                v.nm_running = true;
+                v.nm_result = Some(rx);
+                v.nm_status = "Генерация…".into();
+            }
+            refresh();
+        }
+    });
+
+    // Poll the worker thread without blocking the UI thread.
+    let poll_timer = slint::Timer::default();
+    {
+        let ui_weak = ui.as_weak();
+        let view = view.clone();
+        let refresh = refresh.clone();
+        poll_timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(80),
+            move || {
+                let finished = {
+                    let mut v = view.borrow_mut();
+                    match v.nm_result.as_ref().map(|rx| rx.try_recv()) {
+                        Some(Ok(res)) => {
+                            v.nm_result = None;
+                            v.nm_running = false;
+                            v.nm_status = match res {
+                                Ok(path) => format!("Готово: {}", path.display()),
+                                Err(e) => format!("Ошибка: {e}"),
+                            };
+                            true
+                        }
+                        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                            v.nm_result = None;
+                            v.nm_running = false;
+                            v.nm_status = "Ошибка: поток генерации завершился".into();
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if finished && ui_weak.upgrade().is_some() {
+                    refresh();
+                }
+            },
+        );
+    }
 
     refresh();
     ui.run()

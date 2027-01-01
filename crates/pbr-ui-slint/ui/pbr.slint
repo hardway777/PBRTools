@@ -81,11 +81,103 @@ component CheckToggle inherits Rectangle {
     }
 }
 
+
+// Compact slider styled to match the app palette.
+component ValueSlider inherits Rectangle {
+    in property <float> minimum: 0.0;
+    in property <float> maximum: 1.0;
+    in property <float> value: 0.0;
+    in property <float> step: 0.1;
+    callback changed(float);
+
+    property <float> frac: root.maximum > root.minimum
+        ? min(1.0, max(0.0, (root.value - root.minimum) / (root.maximum - root.minimum)))
+        : 0.0;
+    property <length> travel: max(0px, root.width - 16px);
+
+    pure function value-from-x(px: length) -> float {
+        min(root.maximum, max(root.minimum,
+            round((root.minimum + min(1.0, max(0.0, (px - 8px) / max(1px, root.travel))) * (root.maximum - root.minimum)) / root.step) * root.step))
+    }
+
+    height: 24px;
+    horizontal-stretch: 1;
+
+    track := TouchArea {
+        x: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.changed(root.value-from-x(self.mouse-x));
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.changed(root.value-from-x(self.mouse-x));
+            }
+        }
+    }
+
+    Rectangle {
+        x: 8px;
+        y: (root.height - 4px) / 2;
+        width: root.travel;
+        height: 4px;
+        border-radius: 2px;
+        background: #2f3542;
+    }
+    Rectangle {
+        x: 8px;
+        y: (root.height - 4px) / 2;
+        width: root.travel * root.frac;
+        height: 4px;
+        border-radius: 2px;
+        background: #f2a65a;
+    }
+    Rectangle {
+        x: 8px + root.travel * root.frac;
+        y: (root.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #f2a65a;
+    }
+}
+
 component Panel inherits Rectangle {
     border-radius: 10px;
     background: #1c1f26;
     border-width: 1px;
     border-color: #2b303a;
+}
+
+
+component TabButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 30px;
+    width: text.preferred-width + 28px;
+    border-radius: 7px;
+    background: root.active ? #2b313c : transparent;
+    border-width: 1px;
+    border-color: root.active ? #3f4756 : transparent;
+
+    text := Text {
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? #f2f4f8 : #8b93a1;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
 }
 
 export component MainWindow inherits Window {
@@ -115,6 +207,29 @@ export component MainWindow inherits Window {
     in property <bool> can-combine: false;
     in property <bool> can-unpack: false;
 
+    // ---- normal-map operation ----
+    in-out property <int> mode: 0; // 0 = channels, 1 = normal map
+    in property <bool> nm-has-height: false;
+    in property <image> nm-thumb;
+    in property <string> nm-file-name: "Карта высоты не выбрана";
+    in property <string> nm-file-info: "";
+    in property <[string]> nm-methods;
+    in property <[string]> nm-formats;
+    in property <[string]> nm-radii;
+    in property <[string]> nm-smooths;
+    in property <int> nm-method-index: 0;
+    in property <int> nm-format-index: 0;
+    in property <int> nm-radius-index: 0;
+    in property <int> nm-smooth-index: 0;
+    in property <float> nm-strength: 1.0;
+    in property <string> nm-strength-label: "1.0";
+    in property <bool> nm-invert-height: false;
+    in property <bool> nm-height-in-alpha: false;
+    in property <string> nm-output-path: "";
+    in property <bool> nm-running: false;
+    in property <bool> nm-can-run: false;
+    in property <string> nm-status: "";
+
     // ---- user actions ----
     callback add-files();
     callback select-preset(string);
@@ -130,6 +245,17 @@ export component MainWindow inherits Window {
     callback reset-output-folder();
     callback combine();
     callback unpack-texture();
+    callback choose-height-map();
+    callback clear-height-map();
+    callback set-nm-method(string);
+    callback set-nm-format(string);
+    callback set-nm-radius(string);
+    callback set-nm-smooth(string);
+    callback set-nm-strength(float);
+    callback set-nm-invert-height(bool);
+    callback set-nm-height-in-alpha(bool);
+    callback generate-normal-map();
+    pure callback drop-height(data-transfer) -> bool;
     pure callback accept-drop(data-transfer) -> bool;
     pure callback drop-on-window(data-transfer) -> bool;
     pure callback drop-on-channel(int, data-transfer) -> bool;
@@ -171,336 +297,621 @@ export component MainWindow inherits Window {
                 }
             }
             Rectangle { horizontal-stretch: 1; }
-            ActionButton {
+            if root.mode == 0 : ActionButton {
                 label: "Добавить файлы…";
                 clicked => { root.add-files(); }
             }
         }
 
-        // ---- Preset bar ----
-        Panel {
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Пресет";
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: #e6e8ec;
-                        vertical-alignment: center;
-                    }
-                    ComboBox {
-                        height: 30px;
-                        min-width: 0px;
-                        horizontal-stretch: 1;
-                        model: root.presets;
-                        current-index: root.current-preset;
-                        selected(value) => { root.select-preset(value); }
-                    }
-                    LineEdit {
-                        height: 30px;
-                        width: 210px;
-                        text: root.preset-name;
-                        edited(text) => { root.preset-name = text; }
-                        placeholder-text: "Имя нового пресета";
-                    }
-                    ActionButton {
-                        label: "Сохранить как пресет";
-                        enabled: root.preset-name != "";
-                        clicked => { root.save-preset(root.preset-name); }
-                    }
-                    ActionButton {
-                        label: "Удалить";
-                        enabled: !root.current-preset-builtin;
-                        clicked => { root.delete-preset(); }
-                    }
-                }
-
-                Text {
-                    text: root.preset-description;
-                    font-size: 11px;
-                    color: #8b93a1;
-                    wrap: word-wrap;
-                }
+        // ---- Operation tabs ----
+        HorizontalLayout {
+            spacing: 6px;
+            TabButton {
+                label: "Каналы";
+                active: root.mode == 0;
+                clicked => { root.mode = 0; }
             }
+            TabButton {
+                label: "Карта нормалей";
+                active: root.mode == 1;
+                clicked => { root.mode = 1; }
+            }
+            Rectangle { horizontal-stretch: 1; }
         }
 
-        // ---- Four equal channel cards ----
-        HorizontalLayout {
-            spacing: 12px;
+        if root.mode == 0 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
 
-            for card[i] in root.cards : Panel {
-                // Equal widths regardless of how much content a card has:
-                // zero preferred width + stretch 1 => the row splits evenly.
-                horizontal-stretch: 1;
-                preferred-width: 0px;
-                min-width: 0px;
-
+            // ---- Preset bar ----
+            Panel {
                 VerticalLayout {
                     padding: 10px;
                     spacing: 6px;
 
-                    // Card title: channel letter + role name
                     HorizontalLayout {
                         spacing: 8px;
-                        Rectangle {
-                            width: 26px;
-                            height: 26px;
-                            border-radius: 7px;
-                            background: card.accent;
-                            HorizontalLayout {
-                                alignment: center;
-                                Text {
-                                    text: card.letter;
-                                    font-size: 13px;
-                                    font-weight: 700;
-                                    color: #1a1410;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
                         Text {
-                            text: card.role-title;
+                            text: "Пресет";
                             font-size: 13px;
                             font-weight: 600;
                             color: #e6e8ec;
                             vertical-alignment: center;
-                            overflow: elide;
+                        }
+                        ComboBox {
+                            height: 30px;
+                            min-width: 0px;
                             horizontal-stretch: 1;
+                            model: root.presets;
+                            current-index: root.current-preset;
+                            selected(value) => { root.select-preset(value); }
+                        }
+                        LineEdit {
+                            height: 30px;
+                            width: 210px;
+                            text: root.preset-name;
+                            edited(text) => { root.preset-name = text; }
+                            placeholder-text: "Имя нового пресета";
+                        }
+                        ActionButton {
+                            label: "Сохранить как пресет";
+                            enabled: root.preset-name != "";
+                            clicked => { root.save-preset(root.preset-name); }
+                        }
+                        ActionButton {
+                            label: "Удалить";
+                            enabled: !root.current-preset-builtin;
+                            clicked => { root.delete-preset(); }
                         }
                     }
 
-                    // Texture preview / "+" button / constant placeholder
-                    Rectangle {
-                        height: 150px;
-                        border-radius: 9px;
-                        background: #101318;
-                        border-width: 1px;
-                        border-color: drop.has-drag ? card.accent
-                            : (card.missing ? #8a5136 : #2b303a);
-                        clip: true;
+                    Text {
+                        text: root.preset-description;
+                        font-size: 11px;
+                        color: #8b93a1;
+                        wrap: word-wrap;
+                    }
+                }
+            }
 
-                        if card.kind == 3 && card.has-texture : Image {
-                            source: card.thumb;
-                            width: 100%;
-                            height: 100%;
-                            image-fit: contain;
-                        }
+            // ---- Four equal channel cards ----
+            HorizontalLayout {
+                spacing: 12px;
 
-                        if card.kind == 3 && !card.has-texture : VerticalLayout {
-                            alignment: center;
-                            spacing: 0px;
-                            Text {
-                                text: "+";
-                                font-size: 30px;
-                                font-weight: 300;
-                                color: #7f8796;
-                                horizontal-alignment: center;
+                for card[i] in root.cards : Panel {
+                    // Equal widths regardless of how much content a card has:
+                    // zero preferred width + stretch 1 => the row splits evenly.
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    min-width: 0px;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        // Card title: channel letter + role name
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 7px;
+                                background: card.accent;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: card.letter;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: #1a1410;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
                             Text {
-                                text: "или перетащите файл";
-                                font-size: 10px;
-                                color: #5f6673;
-                                horizontal-alignment: center;
+                                text: card.role-title;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: #e6e8ec;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
                             }
                         }
 
-                        if card.kind != 3 : Text {
-                            text: card.placeholder;
-                            width: 100%;
-                            height: 100%;
-                            font-size: 26px;
-                            color: #4c5361;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        // Click to choose a texture / replace the current one
-                        if card.kind == 3 : TouchArea {
-                            clicked => { root.open-texture(i); }
-                        }
-
-                        // Cross to remove the assigned texture
-                        if card.kind == 3 && card.has-texture : Rectangle {
-                            x: parent.width - 28px;
-                            y: 6px;
-                            width: 22px;
-                            height: 22px;
-                            border-radius: 11px;
-                            background: #1c1f26;
+                        // Texture preview / "+" button / constant placeholder
+                        Rectangle {
+                            height: 150px;
+                            border-radius: 9px;
+                            background: #101318;
                             border-width: 1px;
-                            border-color: #3a4150;
-                            Text {
+                            border-color: drop.has-drag ? card.accent
+                                : (card.missing ? #8a5136 : #2b303a);
+                            clip: true;
+
+                            if card.kind == 3 && card.has-texture : Image {
+                                source: card.thumb;
                                 width: 100%;
                                 height: 100%;
-                                text: "×";
-                                font-size: 14px;
-                                color: #e6e8ec;
+                                image-fit: contain;
+                            }
+
+                            if card.kind == 3 && !card.has-texture : VerticalLayout {
+                                alignment: center;
+                                spacing: 0px;
+                                Text {
+                                    text: "+";
+                                    font-size: 30px;
+                                    font-weight: 300;
+                                    color: #7f8796;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "или перетащите файл";
+                                    font-size: 10px;
+                                    color: #5f6673;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            if card.kind != 3 : Text {
+                                text: card.placeholder;
+                                width: 100%;
+                                height: 100%;
+                                font-size: 26px;
+                                color: #4c5361;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
-                            TouchArea {
-                                clicked => { root.clear-texture(i); }
+
+                            // Click to choose a texture / replace the current one
+                            if card.kind == 3 : TouchArea {
+                                clicked => { root.open-texture(i); }
+                            }
+
+                            // Cross to remove the assigned texture
+                            if card.kind == 3 && card.has-texture : Rectangle {
+                                x: parent.width - 28px;
+                                y: 6px;
+                                width: 22px;
+                                height: 22px;
+                                border-radius: 11px;
+                                background: #1c1f26;
+                                border-width: 1px;
+                                border-color: #3a4150;
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "×";
+                                    font-size: 14px;
+                                    color: #e6e8ec;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    clicked => { root.clear-texture(i); }
+                                }
+                            }
+
+                            // Drop a file directly onto this channel
+                            drop := DropArea {
+                                can-drop(event) => { root.accept-drop(event.data) ? DragAction.copy : DragAction.none }
+                                dropped(event) => {
+                                    root.drop-on-channel(i, event.data);
+                                    return event.proposed-action;
+                                }
                             }
                         }
 
-                        // Drop a file directly onto this channel
-                        drop := DropArea {
-                            can-drop(event) => { root.accept-drop(event.data) ? DragAction.copy : DragAction.none }
-                            dropped(event) => {
-                                root.drop-on-channel(i, event.data);
-                                return event.proposed-action;
+                        if card.kind == 3 : Text {
+                            text: card.texture-name;
+                            font-size: 11px;
+                            color: card.has-texture ? #d5dae3 : #6f7785;
+                            overflow: elide;
+                        }
+                        if card.kind == 3 && card.texture-role != "" : Text {
+                            text: card.texture-role;
+                            font-size: 10px;
+                            color: card.texture-role == "роль не распознана" ? #e07a6a : #8b93a1;
+                            overflow: elide;
+                        }
+
+                        // Per-channel options
+                        VerticalLayout {
+                            spacing: 1px;
+                            Text { text: "Источник"; font-size: 10px; color: #7f8796; }
+                            ComboBox {
+                                height: 30px;
+                                min-width: 0px;
+                                width: 100%;
+                                model: root.kinds;
+                                current-index: card.kind;
+                                selected(value) => { root.set-kind(i, value); }
                             }
                         }
-                    }
 
-                    if card.kind == 3 : Text {
-                        text: card.texture-name;
-                        font-size: 11px;
-                        color: card.has-texture ? #d5dae3 : #6f7785;
-                        overflow: elide;
-                    }
-                    if card.kind == 3 && card.texture-role != "" : Text {
-                        text: card.texture-role;
-                        font-size: 10px;
-                        color: card.texture-role == "роль не распознана" ? #e07a6a : #8b93a1;
-                        overflow: elide;
-                    }
-
-                    // Per-channel options
-                    VerticalLayout {
-                        spacing: 1px;
-                        Text { text: "Источник"; font-size: 10px; color: #7f8796; }
-                        ComboBox {
-                            height: 30px;
-                            min-width: 0px;
-                            width: 100%;
-                            model: root.kinds;
-                            current-index: card.kind;
-                            selected(value) => { root.set-kind(i, value); }
-                        }
-                    }
-
-                    if card.kind == 3 : VerticalLayout {
-                        spacing: 1px;
-                        Text { text: "Роль текстуры"; font-size: 10px; color: #7f8796; }
-                        ComboBox {
-                            height: 30px;
-                            min-width: 0px;
-                            width: 100%;
-                            model: root.roles;
-                            current-index: card.role-index;
-                            selected(value) => { root.set-role(i, value); }
-                        }
-                    }
-
-                    if card.kind == 3 : VerticalLayout {
-                        spacing: 1px;
-                        Text { text: "Что взять из текстуры"; font-size: 10px; color: #7f8796; }
-                        ComboBox {
-                            height: 30px;
-                            min-width: 0px;
-                            width: 100%;
-                            model: root.extracts;
-                            current-index: card.extract-index;
-                            selected(value) => { root.set-extract(i, value); }
-                        }
-                    }
-
-                    if card.kind == 3 : VerticalLayout {
-                        spacing: 2px;
-                        HorizontalLayout {
-                            alignment: center;
-                            CheckToggle {
-                                checked: card.invert;
-                                toggled(checked) => { root.set-invert(i, checked); }
+                        if card.kind == 3 : VerticalLayout {
+                            spacing: 1px;
+                            Text { text: "Роль текстуры"; font-size: 10px; color: #7f8796; }
+                            ComboBox {
+                                height: 30px;
+                                min-width: 0px;
+                                width: 100%;
+                                model: root.roles;
+                                current-index: card.role-index;
+                                selected(value) => { root.set-role(i, value); }
                             }
+                        }
+
+                        if card.kind == 3 : VerticalLayout {
+                            spacing: 1px;
+                            Text { text: "Что взять из текстуры"; font-size: 10px; color: #7f8796; }
+                            ComboBox {
+                                height: 30px;
+                                min-width: 0px;
+                                width: 100%;
+                                model: root.extracts;
+                                current-index: card.extract-index;
+                                selected(value) => { root.set-extract(i, value); }
+                            }
+                        }
+
+                        if card.kind == 3 : VerticalLayout {
+                            spacing: 2px;
+                            HorizontalLayout {
+                                alignment: center;
+                                CheckToggle {
+                                    checked: card.invert;
+                                    toggled(checked) => { root.set-invert(i, checked); }
+                                }
+                            }
+                            Text {
+                                text: "Инверсия";
+                                font-size: 10px;
+                                color: #7f8796;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        // Keep controls packed at the top when the card is taller
+                        // than its content (e.g. constant/empty channels).
+                        Rectangle { vertical-stretch: 1; min-height: 0px; }
+                    }
+                }
+            }
+
+            Rectangle { vertical-stretch: 1; min-height: 0px; }
+
+            // ---- Output + combine ----
+            Panel {
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Куда сохранять";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: #e6e8ec;
+                            vertical-alignment: center;
                         }
                         Text {
-                            text: "Инверсия";
-                            font-size: 10px;
-                            color: #7f8796;
-                            horizontal-alignment: center;
+                            text: root.output-folder-text;
+                            font-size: 11px;
+                            color: #a7b0bf;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        ActionButton {
+                            label: "Выбрать папку…";
+                            clicked => { root.choose-output-folder(); }
+                        }
+                        ActionButton {
+                            label: "Рядом с текстурой";
+                            enabled: root.custom-output;
+                            clicked => { root.reset-output-folder(); }
                         }
                     }
 
-                    // Keep controls packed at the top when the card is taller
-                    // than its content (e.g. constant/empty channels).
-                    Rectangle { vertical-stretch: 1; min-height: 0px; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 1px;
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Text {
+                                text: root.output-path == "" ? "Результат: —" : "Результат: " + root.output-path;
+                                font-size: 11px;
+                                color: #8b93a1;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.status;
+                                font-size: 11px;
+                                color: #a7b0bf;
+                                overflow: elide;
+                                visible: root.status != "";
+                            }
+                        }
+                        ActionButton {
+                            label: "Распаковать текстуру";
+                            enabled: root.can-unpack;
+                            clicked => { root.unpack-texture(); }
+                        }
+                        ActionButton {
+                            label: "Скомбинировать";
+                            primary: true;
+                            large: true;
+                            enabled: root.can-combine;
+                            clicked => { root.combine(); }
+                        }
+                    }
                 }
             }
         }
 
-        Rectangle { vertical-stretch: 1; min-height: 0px; }
+        if root.mode == 1 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+            // Invisible width anchor: keeps the layout's preferred width equal
+            // to the channels tab (1040px) so the window does not shrink when
+            // switching tabs.
+            Rectangle { width: 1012px; height: 0px; }
 
-        // ---- Output + combine ----
-        Panel {
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
+            Panel {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+                    alignment: start;
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Куда сохранять";
-                        font-size: 12px;
-                        font-weight: 600;
-                        color: #e6e8ec;
-                        vertical-alignment: center;
+                    // Height map picker
+                    HorizontalLayout {
+                        spacing: 14px;
+
+                        Rectangle {
+                            width: 170px;
+                            height: 150px;
+                            border-radius: 9px;
+                            background: #101318;
+                            border-width: 1px;
+                            border-color: nm-drop.has-drag ? #f2a65a : #2b303a;
+                            clip: true;
+
+                            if root.nm-has-height : Image {
+                                source: root.nm-thumb;
+                                width: 100%;
+                                height: 100%;
+                                image-fit: contain;
+                            }
+                            if !root.nm-has-height : VerticalLayout {
+                                alignment: center;
+                                spacing: 0px;
+                                Text {
+                                    text: "+";
+                                    font-size: 30px;
+                                    font-weight: 300;
+                                    color: #7f8796;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "или перетащите файл";
+                                    font-size: 10px;
+                                    color: #5f6673;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                            TouchArea {
+                                clicked => { root.choose-height-map(); }
+                            }
+                            nm-drop := DropArea {
+                                can-drop(event) => { root.accept-drop(event.data) ? DragAction.copy : DragAction.none }
+                                dropped(event) => {
+                                    root.drop-height(event.data);
+                                    return event.proposed-action;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            vertical-stretch: 1;
+                            alignment: start;
+                            Text {
+                                text: "Карта высоты";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: #e6e8ec;
+                            }
+                            Text {
+                                text: root.nm-file-name;
+                                font-size: 12px;
+                                color: root.nm-has-height ? #d5dae3 : #6f7785;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.nm-file-info;
+                                font-size: 11px;
+                                color: #8b93a1;
+                                visible: root.nm-file-info != "";
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ActionButton {
+                                    label: "Выбрать карту высоты…";
+                                    clicked => { root.choose-height-map(); }
+                                }
+                                ActionButton {
+                                    label: "Убрать";
+                                    enabled: root.nm-has-height;
+                                    clicked => { root.clear-height-map(); }
+                                }
+                            }
+                            Text {
+                                text: "8- и 16-битные PNG/TGA/TIFF (16 бит предпочтительнее — меньше ступенек на градиентах).";
+                                font-size: 11px;
+                                color: #6f7785;
+                                wrap: word-wrap;
+                                width: 100%;
+                            }
+                        }
                     }
-                    Text {
-                        text: root.output-folder-text;
-                        font-size: 11px;
-                        color: #a7b0bf;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
+
+                    // Method, format, kernel radius, smoothing
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            alignment: start;
+                            Text { text: "Метод"; font-size: 10px; color: #7f8796; }
+                            ComboBox {
+                                height: 30px;
+                                min-width: 0px;
+                                width: 100%;
+                                model: root.nm-methods;
+                                current-index: root.nm-method-index;
+                                selected(value) => { root.set-nm-method(value); }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            alignment: start;
+                            Text { text: "Формат нормалей"; font-size: 10px; color: #7f8796; }
+                            ComboBox {
+                                height: 30px;
+                                min-width: 0px;
+                                width: 100%;
+                                model: root.nm-formats;
+                                current-index: root.nm-format-index;
+                                selected(value) => { root.set-nm-format(value); }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            alignment: start;
+                            Text { text: "Размер свёртки"; font-size: 10px; color: #7f8796; }
+                            ComboBox {
+                                height: 30px;
+                                min-width: 0px;
+                                width: 100%;
+                                model: root.nm-radii;
+                                current-index: root.nm-radius-index;
+                                selected(value) => { root.set-nm-radius(value); }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            alignment: start;
+                            Text { text: "Сглаживание"; font-size: 10px; color: #7f8796; }
+                            ComboBox {
+                                height: 30px;
+                                min-width: 0px;
+                                width: 100%;
+                                model: root.nm-smooths;
+                                current-index: root.nm-smooth-index;
+                                selected(value) => { root.set-nm-smooth(value); }
+                            }
+                        }
                     }
-                    ActionButton {
-                        label: "Выбрать папку…";
-                        clicked => { root.choose-output-folder(); }
+
+                    // Strength slider
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: "Сила";
+                            font-size: 12px;
+                            color: #e6e8ec;
+                            vertical-alignment: center;
+                        }
+                        ValueSlider {
+                            minimum: 0.1;
+                            maximum: 10.0;
+                            step: 0.1;
+                            value: root.nm-strength;
+                            changed(value) => { root.set-nm-strength(value); }
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: "×" + root.nm-strength-label;
+                            font-size: 12px;
+                            color: #a7b0bf;
+                            vertical-alignment: center;
+                            width: 44px;
+                        }
                     }
-                    ActionButton {
-                        label: "Рядом с текстурой";
-                        enabled: root.custom-output;
-                        clicked => { root.reset-output-folder(); }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        CheckToggle {
+                            checked: root.nm-invert-height;
+                            toggled(checked) => { root.set-nm-invert-height(checked); }
+                        }
+                        Text {
+                            text: "Инверсия высоты";
+                            font-size: 12px;
+                            color: #d5dae3;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { width: 12px; }
+                        CheckToggle {
+                            checked: root.nm-height-in-alpha;
+                            toggled(checked) => { root.set-nm-height-in-alpha(checked); }
+                        }
+                        Text {
+                            text: "Высоту в альфа-канал";
+                            font-size: 12px;
+                            color: #d5dae3;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                 }
+            }
 
-                HorizontalLayout {
-                    spacing: 12px;
-                    VerticalLayout {
-                        spacing: 1px;
-                        horizontal-stretch: 1;
-                        alignment: center;
-                        Text {
-                            text: root.output-path == "" ? "Результат: —" : "Результат: " + root.output-path;
-                            font-size: 11px;
-                            color: #8b93a1;
-                            overflow: elide;
+            Rectangle { vertical-stretch: 1; min-height: 0px; }
+
+            Panel {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 1px;
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Text {
+                                text: root.nm-output-path == "" ? "Результат: —" : "Результат: " + root.nm-output-path;
+                                font-size: 11px;
+                                color: #8b93a1;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.nm-status;
+                                font-size: 11px;
+                                color: #a7b0bf;
+                                overflow: elide;
+                                visible: root.nm-status != "";
+                            }
                         }
-                        Text {
-                            text: root.status;
-                            font-size: 11px;
-                            color: #a7b0bf;
-                            overflow: elide;
-                            visible: root.status != "";
+                        ActionButton {
+                            label: root.nm-running ? "Генерация…" : "Сгенерировать карту нормалей";
+                            primary: true;
+                            large: true;
+                            enabled: root.nm-can-run && !root.nm-running;
+                            clicked => { root.generate-normal-map(); }
                         }
-                    }
-                    ActionButton {
-                        label: "Распаковать текстуру";
-                        enabled: root.can-unpack;
-                        clicked => { root.unpack-texture(); }
-                    }
-                    ActionButton {
-                        label: "Скомбинировать";
-                        primary: true;
-                        large: true;
-                        enabled: root.can-combine;
-                        clicked => { root.combine(); }
                     }
                 }
             }

@@ -6,6 +6,7 @@
 //! - [`preset`]    — how output channels R/G/B/A are assembled from source roles
 //! - [`pack`]      — actual pixel operations
 
+pub mod normal_map;
 pub mod pack;
 pub mod preset;
 pub mod recognize;
@@ -16,6 +17,10 @@ pub use pack::{
 };
 pub use preset::{
     ChannelLayout, ChannelMapping, ChannelSource, Extraction, OutputFormat, OutputSettings, Preset,
+};
+pub use normal_map::{
+    HeightField, MAX_RADIUS, MAX_SMOOTHING, NormalFormat, NormalMapParams, NormalMethod, load_height,
+    normal_map,
 };
 pub use recognize::{RecognitionResult, RecognitionRule, Recognizer, RuleSet, RuleSetError};
 pub use role::SemanticRole;
