@@ -132,8 +132,12 @@ pub struct AutoAssignResult {
 struct PersistedState {
     #[serde(default)]
     output_dir: Option<PathBuf>,
+    /// Legacy single height map (older state files); migrated into
+    /// `height_maps` on load.
     #[serde(default)]
     height_map: Option<PathBuf>,
+    #[serde(default)]
+    height_maps: Vec<PathBuf>,
     #[serde(default)]
     normal_params: NormalMapParams,
 }
@@ -191,6 +195,10 @@ fn file_stem(path: &Path) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
 fn file_name_of(path: &Path) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -208,8 +216,9 @@ pub struct AppState {
     pub slots: [ChannelSlot; CHANNEL_COUNT],
     /// Custom output folder; `None` = folder of the first assigned texture.
     pub output_dir: Option<PathBuf>,
-    /// Height map for normal-map generation (separate from channel slots).
-    pub height_map: Option<PathBuf>,
+    /// Height maps queued for normal-map generation (separate from channel
+    /// slots), in the order they were added. Duplicates are ignored.
+    pub height_maps: Vec<PathBuf>,
     /// Parameters of the normal-map operation.
     pub normal_params: NormalMapParams,
 }
@@ -225,46 +234,56 @@ impl AppState {
             active_preset: 0,
             slots: std::array::from_fn(|_| ChannelSlot::default()),
             output_dir: None,
-            height_map: None,
+            height_maps: Vec::new(),
             normal_params: NormalMapParams::default(),
         }
     }
 
-    /// Choose the height map used for normal-map generation.
-    pub fn set_height_map(&mut self, path: impl Into<PathBuf>) {
-        self.height_map = Some(path.into());
+    /// Add height maps to the normal-map queue. Paths already present in the
+    /// queue (or repeated within `paths`) are skipped. Returns the files that
+    /// were actually added.
+    pub fn add_height_maps<I, P>(&mut self, paths: I) -> Vec<PathBuf>
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        let mut added = Vec::new();
+        for path in paths {
+            let path: PathBuf = path.into();
+            let key = path_key(&path);
+            if self.height_maps.iter().any(|p| path_key(p) == key) {
+                continue;
+            }
+            self.height_maps.push(path.clone());
+            added.push(path);
+        }
+        added
     }
 
-    pub fn clear_height_map(&mut self) {
-        self.height_map = None;
+    /// Remove one height map from the queue by index.
+    pub fn remove_height_map(&mut self, index: usize) {
+        if index < self.height_maps.len() {
+            self.height_maps.remove(index);
+        }
     }
 
-    /// Folder for the normal map: custom output folder or next to the height map.
-    pub fn normal_output_folder(&self) -> Option<PathBuf> {
-        self.output_dir.clone().or_else(|| {
-            self.height_map
-                .as_ref()
-                .and_then(|p| p.parent())
-                .map(|p| p.to_path_buf())
-        })
+    pub fn clear_height_maps(&mut self) {
+        self.height_maps.clear();
     }
 
-    /// `<folder>/<height stem>_Normal.png`.
-    pub fn normal_output_path(&self) -> Option<PathBuf> {
-        let stem = self.height_map.as_deref().and_then(file_stem)?;
-        let dir = self.normal_output_folder()?;
+    /// Where the normal map for `height` is written: the custom output folder
+    /// if set, otherwise next to the height map.
+    pub fn normal_output_path_for(&self, height: &Path) -> Option<PathBuf> {
+        let stem = file_stem(height)?;
+        let dir = match &self.output_dir {
+            Some(dir) => dir.clone(),
+            None => height.parent()?.to_path_buf(),
+        };
         Some(dir.join(format!("{stem}_Normal.png")))
     }
 
     pub fn has_normal_input(&self) -> bool {
-        self.height_map.is_some()
-    }
-
-    /// Generate the normal map from the selected height map and save it.
-    pub fn generate_normal_map(&self) -> Result<PathBuf, AppError> {
-        let height = self.height_map.clone().ok_or(AppError::NoHeightMap)?;
-        let out = self.normal_output_path().ok_or(AppError::NoHeightMap)?;
-        render_normal_map(&height, &self.normal_params, &out)
+        !self.height_maps.is_empty()
     }
 
     pub fn active_preset(&self) -> Option<&Preset> {
@@ -828,7 +847,8 @@ impl AppState {
         )?;
         let state = PersistedState {
             output_dir: self.output_dir.clone(),
-            height_map: self.height_map.clone(),
+            height_map: None,
+            height_maps: self.height_maps.clone(),
             normal_params: self.normal_params.clone(),
         };
         std::fs::write(
@@ -864,7 +884,16 @@ impl AppState {
             if let Ok(data) = std::fs::read_to_string(&state_path) {
                 if let Ok(state) = serde_json::from_str::<PersistedState>(&data) {
                     self.output_dir = state.output_dir;
-                    self.height_map = state.height_map;
+                    self.height_maps = state.height_maps;
+                    if let Some(single) = state.height_map {
+                        if !self
+                            .height_maps
+                            .iter()
+                            .any(|p| path_key(p) == path_key(&single))
+                        {
+                            self.height_maps.insert(0, single);
+                        }
+                    }
                     self.normal_params = state.normal_params;
                     self.normal_params.radius = self.normal_params.radius.clamp(1, pbr_core::MAX_RADIUS);
                     self.normal_params.smoothing = self
@@ -1182,54 +1211,98 @@ mod tests {
         assert!(other.presets.iter().any(|p| p.name == "My ORM"));
         assert!(!other.presets.iter().find(|p| p.name == "My ORM").unwrap().builtin);
         assert_eq!(other.output_dir, Some(dir.join("out")));
-        assert!(other.height_map.is_none());
+        assert!(other.height_maps.is_empty());
         assert_eq!(other.normal_params, NormalMapParams::default());
     }
 
     #[test]
-    fn normal_map_is_generated_next_to_height_and_persisted() {
+    fn normal_map_batch_dedupes_removes_and_persists() {
         let dir = temp_dir("normal");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let height_path = dir.join("rock_Height.png");
-        // A ramp rising to the right must tilt the red channel below 128.
+        let a = dir.join("rock_Height.png");
+        let b = dir.join("brick_Height.png");
         save_plane(
             &Plane {
                 width: 5,
                 height: 1,
                 data: vec![0, 64, 128, 191, 255],
             },
-            &height_path,
+            &a,
+            OutputFormat::Png,
+        )
+        .unwrap();
+        save_plane(
+            &Plane {
+                width: 2,
+                height: 2,
+                data: vec![0, 0, 0, 0],
+            },
+            &b,
             OutputFormat::Png,
         )
         .unwrap();
 
         let mut state = AppState::new();
         assert!(!state.has_normal_input());
-        assert!(matches!(state.generate_normal_map(), Err(AppError::NoHeightMap)));
-        state.set_height_map(&height_path);
-        assert_eq!(state.normal_output_path(), Some(dir.join("rock_Height_Normal.png")));
-        state.normal_params.height_in_alpha = true;
+        assert!(matches!(
+            render_normal_map(&a, &state.normal_params, &dir.join("x.png")),
+            Ok(_)
+        ));
 
-        let out = state.generate_normal_map().unwrap();
-        assert_eq!(out, dir.join("rock_Height_Normal.png"));
+        // Duplicates inside one batch and against the existing queue are ignored.
+        let added = state.add_height_maps([a.clone(), a.clone(), b.clone()]);
+        assert_eq!(added, vec![a.clone(), b.clone()]);
+        assert_eq!(state.add_height_maps([a.clone()]).len(), 0);
+        assert_eq!(state.height_maps.len(), 2);
+
+        assert_eq!(
+            state.normal_output_path_for(&a),
+            Some(dir.join("rock_Height_Normal.png"))
+        );
+        let out = state.normal_output_path_for(&a).unwrap();
+        state.normal_params.height_in_alpha = true;
+        render_normal_map(&a, &state.normal_params, &out).unwrap();
         let img = image::open(&out).unwrap().to_rgba8();
         assert_eq!(img.dimensions(), (5, 1));
         let p = img.get_pixel(2, 0).0;
         assert!(p[0] < 128, "red should tilt, got {}", p[0]);
-        assert!((p[3] as i32 - 128).abs() <= 1, "height 0.5 written into alpha, got {}", p[3]);
+        assert!(
+            (p[3] as i32 - 128).abs() <= 1,
+            "height 0.5 written into alpha, got {}",
+            p[3]
+        );
 
-        // Custom output folder redirects the normal map too.
+        // Custom output folder redirects every file.
         state.set_output_dir(Some(dir.join("out")));
         assert_eq!(
-            state.normal_output_path(),
+            state.normal_output_path_for(&a),
             Some(dir.join("out").join("rock_Height_Normal.png"))
         );
+
+        state.remove_height_map(0);
+        assert_eq!(state.height_maps, vec![b.clone()]);
 
         let mut other = AppState::new();
         state.save_settings(&dir).unwrap();
         other.load_settings(&dir).unwrap();
-        assert_eq!(other.height_map, Some(height_path));
+        assert_eq!(other.height_maps, vec![b.clone()]);
         assert!(other.normal_params.height_in_alpha);
+
+        // Legacy single-map state files still load.
+        let legacy = PersistedState {
+            output_dir: None,
+            height_map: Some(a.clone()),
+            height_maps: Vec::new(),
+            normal_params: NormalMapParams::default(),
+        };
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let mut old = AppState::new();
+        old.load_settings(&dir).unwrap();
+        assert_eq!(old.height_maps, vec![a]);
     }
 }

@@ -135,12 +135,43 @@ fn thumbnail(cache: &mut HashMap<PathBuf, Image>, path: &Path) -> Image {
     bytes
 }
 
+enum NmEvent {
+    /// A worker started processing the file at this index.
+    Start(usize),
+    /// A worker finished (or failed) the file at this index.
+    Done(usize, Result<PathBuf, String>),
+    AllDone,
+}
+
 #[derive(Default)]
 struct ViewState {
     status: String,
     nm_status: String,
     nm_running: bool,
-    nm_result: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    nm_events: Option<std::sync::mpsc::Receiver<NmEvent>>,
+    /// Visible index range (inclusive) of the thumbnail grid.
+    nm_visible: VisibleRange,
+    /// Per-file state: 0 queued, 1 processing, 2 done, 3 error.
+    nm_states: Vec<u8>,
+    nm_errors: Vec<String>,
+    /// File shown in the preview box (processing one, else the last processed).
+    nm_current: Option<usize>,
+    nm_done: usize,
+    nm_failed: usize,
+    nm_last_result: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VisibleRange {
+    first: usize,
+    last: usize,
+}
+
+impl Default for VisibleRange {
+    fn default() -> Self {
+        // First two rows are prefetched before the grid reports its viewport.
+        Self { first: 0, last: 23 }
+    }
 }
 
 fn string_model(items: &[String]) -> ModelRc<SharedString> {
@@ -173,6 +204,18 @@ fn smooth_labels() -> Vec<String> {
     v
 }
 
+fn request_thumb(
+    path: &Path,
+    requested: &RefCell<std::collections::HashSet<PathBuf>>,
+    tx: &std::sync::mpsc::Sender<PathBuf>,
+) {
+    let mut req = requested.borrow_mut();
+    if !req.contains(path) {
+        req.insert(path.to_path_buf());
+        let _ = tx.send(path.to_path_buf());
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     let state = Rc::new(RefCell::new(AppState::new()));
@@ -181,11 +224,38 @@ fn main() -> Result<(), slint::PlatformError> {
     let settings = settings_dir();
     let _ = state.borrow_mut().load_settings(&settings);
 
+    // Decoding large height maps for grid thumbnails must not run on the UI
+    // thread, otherwise the window freezes while scrolling a batch.
+    let (thumb_req_tx, thumb_req_rx) = std::sync::mpsc::channel::<PathBuf>();
+    let (thumb_res_tx, thumb_res_rx) =
+        std::sync::mpsc::channel::<(PathBuf, Option<(u32, u32, Vec<u8>)>)>();
+    std::thread::spawn(move || {
+        while let Ok(path) = thumb_req_rx.recv() {
+            let decoded = pbr_core::load_rgba(&path).ok().map(|img| {
+                let thumb = image::DynamicImage::ImageRgba8(img)
+                    .thumbnail(160, 160)
+                    .to_rgba8();
+                let (w, h) = thumb.dimensions();
+                (w, h, thumb.into_raw())
+            });
+            if thumb_res_tx.send((path, decoded)).is_err() {
+                break;
+            }
+        }
+    });
+    let nm_thumbs: Rc<RefCell<HashMap<PathBuf, Image>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let nm_requested: Rc<RefCell<std::collections::HashSet<PathBuf>>> =
+        Rc::new(RefCell::new(Default::default()));
+
     let refresh: Rc<dyn Fn()> = Rc::new({
         let ui_weak = ui.as_weak();
         let state = state.clone();
         let view = view.clone();
         let thumbs = thumbs.clone();
+        let nm_thumbs = nm_thumbs.clone();
+        let nm_requested = nm_requested.clone();
+        let thumb_req_tx = thumb_req_tx.clone();
         move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
@@ -365,30 +435,94 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_nm_strength_label(format!("{:.1}", params.strength).into());
             ui.set_nm_invert_height(params.invert_height);
             ui.set_nm_height_in_alpha(params.height_in_alpha);
-            if let Some(path) = state.height_map.as_deref() {
-                let thumb = thumbnail(&mut cache, path);
-                ui.set_nm_thumb(thumb);
-                ui.set_nm_has_height(true);
+
+            let count = state.height_maps.len();
+            ui.set_nm_count(count as i32);
+            ui.set_nm_has_files(count > 0);
+
+            // Preview box: the file being processed, otherwise the last
+            // processed one, otherwise the first queued file.
+            let preview_idx = view
+                .nm_current
+                .filter(|i| *i < count)
+                .or_else(|| (count > 0).then_some(0));
+            let mut preview_has = false;
+            let mut preview_name = String::new();
+            let mut preview_img: Option<Image> = None;
+            if let Some(i) = preview_idx {
+                let path = &state.height_maps[i];
+                preview_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("height")
+                    .to_string();
+                if let Some(img) = nm_thumbs.borrow().get(path) {
+                    preview_img = Some(img.clone());
+                } else {
+                    request_thumb(path, &nm_requested, &thumb_req_tx);
+                }
+            }
+            if let Some(img) = preview_img {
+                ui.set_nm_preview_thumb(img);
+                preview_has = true;
+            } else if !preview_has {
+                ui.set_nm_preview_thumb(Image::default());
+            }
+            ui.set_nm_preview_has_thumb(preview_has);
+            ui.set_nm_preview_name(preview_name.into());
+
+            // Grid cards with lazy thumbnails for the visible range.
+            let logical_w =
+                ui.window().size().width as f32 / ui.window().scale_factor().max(0.01);
+            let cols = (((logical_w - 44.0 + 8.0) / 116.0).floor() as i32).max(1);
+            if ui.get_nm_cols() != cols {
+                ui.set_nm_cols(cols);
+            }
+            let vis_first = view.nm_visible.first;
+            let vis_last = view.nm_visible.last;
+            let mut cards: Vec<HeightCard> = Vec::with_capacity(count);
+            for (i, path) in state.height_maps.iter().enumerate() {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("height")
                     .to_string();
-                ui.set_nm_file_name(name.into());
-                let info = match image::image_dimensions(path) {
-                    Ok((w, h)) => format!("{w}×{h} px"),
-                    Err(e) => format!("не удалось прочитать: {e}"),
-                };
-                ui.set_nm_file_info(info.into());
-            } else {
-                ui.set_nm_thumb(Image::default());
-                ui.set_nm_has_height(false);
-                ui.set_nm_file_name("Карта высоты не выбрана".into());
-                ui.set_nm_file_info("".into());
+                let cached = nm_thumbs.borrow().get(path).cloned();
+                let has_thumb = cached.is_some();
+                let thumb = cached.unwrap_or_default();
+                if !has_thumb && i >= vis_first && i <= vis_last {
+                    request_thumb(path, &nm_requested, &thumb_req_tx);
+                }
+                cards.push(HeightCard {
+                    name: name.into(),
+                    thumb,
+                    has_thumb,
+                    state: view.nm_states.get(i).copied().unwrap_or(0) as i32,
+                    status: view.nm_errors.get(i).cloned().unwrap_or_default().into(),
+                });
             }
+            ui.set_nm_cards(ModelRc::from(cards.as_slice()));
+
+            let header = if count == 0 {
+                "Карта высоты ещё не выбрана".to_string()
+            } else if view.nm_running {
+                let cur = view.nm_current.map(|c| c + 1).unwrap_or(0);
+                format!("Идёт обработка: {} из {}", cur, count)
+            } else {
+                let mut text = format!("Файлов в списке: {}", count);
+                if view.nm_done > 0 || view.nm_failed > 0 {
+                    text.push_str(&format!(" · готово: {}", view.nm_done));
+                    if view.nm_failed > 0 {
+                        text.push_str(&format!(", с ошибкой: {}", view.nm_failed));
+                    }
+                }
+                text
+            };
+            ui.set_nm_header_info(header.into());
+
             ui.set_nm_output_path(
-                state
-                    .normal_output_path()
+                preview_idx
+                    .and_then(|i| state.normal_output_path_for(&state.height_maps[i]))
                     .map(|p| p.display().to_string())
                     .unwrap_or_default()
                     .into(),
@@ -731,51 +865,155 @@ fn main() -> Result<(), slint::PlatformError> {
         items.iter().position(|s| s == value)
     };
 
-    ui.on_choose_height_map({
+    let add_height_paths: Rc<dyn Fn(Vec<PathBuf>)> = Rc::new({
         let view = view.clone();
         let state = state.clone();
         let save = save_settings_quiet.clone();
         let refresh = refresh.clone();
-        move || {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Карта высоты", &IMAGE_EXTENSIONS)
-                .pick_file()
+        move |paths: Vec<PathBuf>| {
+            let total = paths.len();
+            let added = state.borrow_mut().add_height_maps(paths);
+            let n = state.borrow().height_maps.len();
             {
-                state.borrow_mut().set_height_map(path);
-                save();
-                view.borrow_mut().nm_status.clear();
-                refresh();
+                let mut v = view.borrow_mut();
+                v.nm_states.resize(n, 0);
+                v.nm_errors.resize(n, String::new());
+                if !added.is_empty() {
+                    v.nm_done = 0;
+                    v.nm_failed = 0;
+                }
+                let dup = total - added.len();
+                v.nm_status = if total == 0 {
+                    String::new()
+                } else if added.is_empty() {
+                    "Все файлы уже в списке".to_string()
+                } else if dup > 0 {
+                    format!(
+                        "Добавлено файлов: {}, дубликатов пропущено: {}",
+                        added.len(),
+                        dup
+                    )
+                } else {
+                    format!("Добавлено файлов: {}", added.len())
+                };
             }
+            if !added.is_empty() {
+                save();
+            }
+            refresh();
         }
     });
 
-    ui.on_clear_height_map({
-        let view = view.clone();
-        let state = state.clone();
-        let save = save_settings_quiet.clone();
-        let refresh = refresh.clone();
+    ui.on_choose_height_maps({
+        let add = add_height_paths.clone();
         move || {
-            state.borrow_mut().clear_height_map();
-            save();
-            view.borrow_mut().nm_status.clear();
-            refresh();
+            if let Some(paths) = rfd::FileDialog::new()
+                .add_filter("Карта высоты", &IMAGE_EXTENSIONS)
+                .pick_files()
+            {
+                add(paths);
+            }
         }
     });
 
     ui.on_drop_height({
+        let add = add_height_paths.clone();
+        move |data: slint::DataTransfer| -> bool {
+            let paths = paths_from_transfer(&data);
+            if !paths.is_empty() {
+                add(paths);
+            }
+            true
+        }
+    });
+
+    ui.on_remove_height({
         let view = view.clone();
         let state = state.clone();
         let save = save_settings_quiet.clone();
         let refresh = refresh.clone();
-        move |data: slint::DataTransfer| -> bool {
-            let paths = paths_from_transfer(&data);
-            if let Some(path) = paths.first() {
-                state.borrow_mut().set_height_map(path.clone());
-                save();
-                view.borrow_mut().nm_status.clear();
+        move |index: i32| {
+            if view.borrow().nm_running {
+                return;
             }
+            let index = index.max(0) as usize;
+            state.borrow_mut().remove_height_map(index);
+            let n = state.borrow().height_maps.len();
+            {
+                let mut v = view.borrow_mut();
+                v.nm_states.clear();
+                v.nm_states.resize(n, 0);
+                v.nm_errors.clear();
+                v.nm_errors.resize(n, String::new());
+                v.nm_done = 0;
+                v.nm_failed = 0;
+                v.nm_current = None;
+                v.nm_status.clear();
+            }
+            save();
             refresh();
-            true
+        }
+    });
+
+    ui.on_clear_height_maps({
+        let view = view.clone();
+        let state = state.clone();
+        let save = save_settings_quiet.clone();
+        let refresh = refresh.clone();
+        move || {
+            if view.borrow().nm_running {
+                return;
+            }
+            state.borrow_mut().clear_height_maps();
+            {
+                let mut v = view.borrow_mut();
+                v.nm_states.clear();
+                v.nm_errors.clear();
+                v.nm_done = 0;
+                v.nm_failed = 0;
+                v.nm_current = None;
+                v.nm_last_result = None;
+                v.nm_status.clear();
+            }
+            save();
+            refresh();
+        }
+    });
+
+    ui.on_update_cols({
+        let ui_weak = ui.as_weak();
+        move |w: f32| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let cols = (((w - 44.0 + 8.0) / 116.0).floor() as i32).max(1);
+                if ui.get_nm_cols() != cols {
+                    ui.set_nm_cols(cols);
+                }
+            }
+        }
+    });
+
+    ui.on_ensure_thumbs({
+        let view = view.clone();
+        let refresh = refresh.clone();
+        move |first: f32, last: f32| {
+            let first = first.max(0.0) as usize;
+            let last = last.max(0.0) as usize;
+            let changed = {
+                let mut v = view.borrow_mut();
+                let merged = VisibleRange {
+                    first: v.nm_visible.first.min(first),
+                    last: v.nm_visible.last.max(last),
+                };
+                if merged != v.nm_visible {
+                    v.nm_visible = merged;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                refresh();
+            }
         }
     });
 
@@ -876,67 +1114,150 @@ fn main() -> Result<(), slint::PlatformError> {
             if view.borrow().nm_running {
                 return;
             }
-            let (height, out, params) = {
+            let jobs: Vec<(usize, PathBuf, PathBuf, pbr_core::NormalMapParams)> = {
                 let st = state.borrow();
-                (
-                    st.height_map.clone(),
-                    st.normal_output_path(),
-                    st.normal_params.clone(),
-                )
+                st.height_maps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, h)| {
+                        st.normal_output_path_for(h)
+                            .map(|o| (i, h.clone(), o, st.normal_params.clone()))
+                    })
+                    .collect()
             };
-            let (Some(height), Some(out)) = (height, out) else {
-                view.borrow_mut().nm_status = "Сначала выберите карту высоты".into();
+            if jobs.is_empty() {
+                view.borrow_mut().nm_status = "Сначала добавьте карты высоты".into();
                 refresh();
                 return;
-            };
-            let (tx, rx) = std::sync::mpsc::channel();
+            }
+            let total = jobs.len();
+            let (tx, rx) = std::sync::mpsc::channel::<NmEvent>();
             std::thread::spawn(move || {
-                let res: Result<PathBuf, String> =
-                    render_normal_map(&height, &params, &out).map_err(|e| e.to_string());
-                let _ = tx.send(res);
+                for (i, height, out, params) in jobs {
+                    let _ = tx.send(NmEvent::Start(i));
+                    let res = render_normal_map(&height, &params, &out)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(NmEvent::Done(i, res));
+                }
+                let _ = tx.send(NmEvent::AllDone);
             });
             {
                 let mut v = view.borrow_mut();
                 v.nm_running = true;
-                v.nm_result = Some(rx);
-                v.nm_status = "Генерация…".into();
+                v.nm_done = 0;
+                v.nm_failed = 0;
+                v.nm_states.clear();
+                v.nm_states.resize(total, 0);
+                v.nm_errors.clear();
+                v.nm_errors.resize(total, String::new());
+                v.nm_events = Some(rx);
+                v.nm_status = format!("Обработка: 0 из {total}");
             }
             refresh();
         }
     });
 
-    // Poll the worker thread without blocking the UI thread.
+    // Poll workers without blocking the UI thread: normal-map batch events and
+    // lazily decoded grid thumbnails.
     let poll_timer = slint::Timer::default();
     {
         let ui_weak = ui.as_weak();
         let view = view.clone();
         let refresh = refresh.clone();
+        let nm_thumbs = nm_thumbs.clone();
+        let nm_requested = nm_requested.clone();
         poll_timer.start(
             slint::TimerMode::Repeated,
-            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(60),
             move || {
-                let finished = {
-                    let mut v = view.borrow_mut();
-                    match v.nm_result.as_ref().map(|rx| rx.try_recv()) {
-                        Some(Ok(res)) => {
-                            v.nm_result = None;
-                            v.nm_running = false;
-                            v.nm_status = match res {
-                                Ok(path) => format!("Готово: {}", path.display()),
-                                Err(e) => format!("Ошибка: {e}"),
-                            };
-                            true
-                        }
-                        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                            v.nm_result = None;
-                            v.nm_running = false;
-                            v.nm_status = "Ошибка: поток генерации завершился".into();
-                            true
-                        }
-                        _ => false,
+                let mut dirty = false;
+
+                // Thumbnails decoded by the background thread.
+                while let Ok((path, decoded)) = thumb_res_rx.try_recv() {
+                    nm_requested.borrow_mut().remove(&path);
+                    if let Some((w, h, pixels)) = decoded {
+                        let buf =
+                            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, w, h);
+                        nm_thumbs.borrow_mut().insert(path, Image::from_rgba8(buf));
+                        dirty = true;
                     }
-                };
-                if finished && ui_weak.upgrade().is_some() {
+                }
+
+                // Batch processing progress.
+                {
+                    let mut v = view.borrow_mut();
+                    if let Some(rx) = v.nm_events.take() {
+                        let mut keep = true;
+                        let total = v.nm_states.len();
+                        loop {
+                            match rx.try_recv() {
+                                Ok(NmEvent::Start(i)) => {
+                                    if let Some(s) = v.nm_states.get_mut(i) {
+                                        *s = 1;
+                                    }
+                                    v.nm_current = Some(i);
+                                    v.nm_status = format!("Обработка: {} из {total}", i + 1);
+                                    dirty = true;
+                                }
+                                Ok(NmEvent::Done(i, res)) => {
+                                    match res {
+                                        Ok(path) => {
+                                            if let Some(s) = v.nm_states.get_mut(i) {
+                                                *s = 2;
+                                            }
+                                            v.nm_done += 1;
+                                            v.nm_last_result = Some(path);
+                                        }
+                                        Err(e) => {
+                                            if let Some(s) = v.nm_states.get_mut(i) {
+                                                *s = 3;
+                                            }
+                                            if let Some(er) = v.nm_errors.get_mut(i) {
+                                                *er = e;
+                                            }
+                                            v.nm_failed += 1;
+                                        }
+                                    }
+                                    v.nm_current = Some(i);
+                                    dirty = true;
+                                }
+                                Ok(NmEvent::AllDone) => {
+                                    keep = false;
+                                    v.nm_running = false;
+                                    let folder = v
+                                        .nm_last_result
+                                        .as_ref()
+                                        .and_then(|p| p.parent())
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default();
+                                    v.nm_status = if v.nm_failed == 0 {
+                                        format!("Готово: файлов {} → {}", v.nm_done, folder)
+                                    } else {
+                                        format!(
+                                            "Готово: {}, с ошибкой: {} → {}",
+                                            v.nm_done, v.nm_failed, folder
+                                        )
+                                    };
+                                    dirty = true;
+                                    break;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    keep = false;
+                                    v.nm_running = false;
+                                    v.nm_status = "Ошибка: поток генерации завершился".into();
+                                    dirty = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if keep {
+                            v.nm_events = Some(rx);
+                        }
+                    }
+                }
+
+                if dirty && ui_weak.upgrade().is_some() {
                     refresh();
                 }
             },
